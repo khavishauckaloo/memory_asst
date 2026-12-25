@@ -1522,3 +1522,160 @@ def test_key_repeat_count_skips_vendor_keycode_before_ever_checking_repeat():
     keyboard = FakeKeyboardController.LAST_INSTANCE
     presses = [c for c in (keyboard.calls if keyboard else [])]
     assert presses == []
+
+
+# --- Element targeting must never send a click somewhere the person didn't ---
+
+def test_rect_center_if_usable_rejects_unclickable_rectangles():
+    import types as _types
+    from memory_asst.player import _rect_center_if_usable
+    R = lambda l, t, r, b: _types.SimpleNamespace(left=l, top=t, right=r, bottom=b)
+    assert _rect_center_if_usable(R(100, 200, 300, 400)) == (200, 300)
+    assert _rect_center_if_usable(R(0, 0, 0, 0)) is None            # hidden/empty window
+    assert _rect_center_if_usable(R(10, 10, 10, 50)) is None        # zero width
+    assert _rect_center_if_usable(R(-32000, -32000, -31000, -31000)) is None  # parked off-screen
+    assert _rect_center_if_usable(None) is None
+
+
+def test_click_uses_recorded_point_when_element_is_still_there(monkeypatch):
+    """If the recorded element is still under the recorded point, nothing has
+    moved: click exactly where the person clicked, and never run the
+    (slower, riskier) re-location search."""
+    import memory_asst.player as player_mod
+    monkeypatch.setattr(player_mod, "_element_still_at", lambda ctx, x, y: True)
+    monkeypatch.setattr(player_mod, "_find_element_position",
+                        lambda ctx: (0, 0))  # would be the wrong place
+    ctx = ElementContext(app_name="Taskbar", window_title="Taskbar",
+                         element_name="Search", element_role="ButtonControl")
+    events = [
+        ClickEvent(t=0.0, x=200, y=1060, button="left", pressed=True, context=ctx),
+        ClickEvent(t=0.05, x=200, y=1060, button="left", pressed=False, context=ctx),
+    ]
+    result = Player(speed=1000.0).play(events)
+    mouse = FakeMouseController.LAST_INSTANCE
+    assert (0, 0) not in mouse.moves
+    assert (200, 1060) in mouse.moves
+    assert result.matched_by_element == 2
+
+
+def test_click_release_goes_where_its_press_went(monkeypatch):
+    """A click's release must reuse its press's target, even if a second
+    lookup would (wrongly) answer differently -- otherwise the two halves of
+    one click land in different places and it becomes a drag."""
+    import memory_asst.player as player_mod
+    monkeypatch.setattr(player_mod, "_element_still_at", lambda ctx, x, y: False)
+    answers = iter([(500, 600), (900, 900)])
+    monkeypatch.setattr(player_mod, "_find_element_position", lambda ctx: next(answers))
+    ctx = ElementContext(app_name="App", window_title="App", element_name="OK",
+                         element_role="button")
+    events = [
+        ClickEvent(t=0.0, x=10, y=10, button="left", pressed=True, context=ctx),
+        ClickEvent(t=0.05, x=10, y=10, button="left", pressed=False, context=ctx),
+    ]
+    result = Player(speed=1000.0).play(events)
+    mouse = FakeMouseController.LAST_INSTANCE
+    assert (900, 900) not in mouse.moves
+    assert mouse.moves.count((500, 600)) == 2
+    assert result.matched_by_element == 2
+
+
+def test_click_falls_back_to_recorded_point_when_element_cannot_be_found(monkeypatch):
+    import memory_asst.player as player_mod
+    monkeypatch.setattr(player_mod, "_element_still_at", lambda ctx, x, y: False)
+    monkeypatch.setattr(player_mod, "_find_element_position", lambda ctx: None)
+    ctx = ElementContext(app_name="App", window_title="App", element_name="Gone",
+                         element_role="button")
+    events = [ClickEvent(t=0.0, x=33, y=44, button="left", pressed=True, context=ctx)]
+    result = Player(speed=1000.0).play(events)
+    assert (33, 44) in FakeMouseController.LAST_INSTANCE.moves
+    assert result.matched_by_coordinates == 1
+    assert result.matched_by_element == 0
+
+
+def _scroll_ctx_with_window(x=0, y=0, w=800, h=600):
+    from memory_asst.events import WindowState
+    ws = WindowState(x=x, y=y, width=w, height=h, window_state="normal")
+    return ElementContext(app_name="Browser", window_title="Page", element_name="Row 1",
+                          element_role="ListItemControl", window_state=ws), ws
+
+
+def test_scroll_ticks_use_recorded_point_when_window_has_not_moved(monkeypatch):
+    import memory_asst.player as player_mod
+    ctx, ws = _scroll_ctx_with_window()
+    monkeypatch.setattr(player_mod, "_get_window_state_multiplatform", lambda x, y: ws)
+
+    def boom(*a, **k):
+        raise AssertionError("must not chase UI elements while scrolling")
+    monkeypatch.setattr(player_mod, "_element_still_at", boom)
+    monkeypatch.setattr(player_mod, "_find_element_position", boom)
+
+    player = Player(speed=1000.0, prefer_semantic_target=True)
+    events = [ScrollEvent(t=0.1 * i, x=50, y=60, dx=0.0, dy=-1.0, context=ctx) for i in range(5)]
+    result = player.play(events)
+
+    mouse = FakeMouseController.LAST_INSTANCE
+    assert [c for c in mouse.calls if c[0] == "scroll"] == [("scroll", 0.0, -1.0)] * 5
+    assert set(mouse.moves) == {(50, 60)}
+    assert result.matched_by_coordinates == 5
+
+
+def test_scroll_falls_back_to_semantic_target_when_window_moved(monkeypatch):
+    import memory_asst.player as player_mod
+    from memory_asst.events import WindowState
+    ctx, _ = _scroll_ctx_with_window()
+    moved = WindowState(x=300, y=300, width=800, height=600, window_state="normal")
+    monkeypatch.setattr(player_mod, "_get_window_state_multiplatform", lambda x, y: moved)
+    monkeypatch.setattr(player_mod, "_element_still_at", lambda c, x, y: False)
+    monkeypatch.setattr(player_mod, "_find_element_position", lambda c: (777, 888))
+
+    player = Player(speed=1000.0, prefer_semantic_target=True)
+    result = player.play([ScrollEvent(t=0.0, x=50, y=60, dx=0.0, dy=-1.0, context=ctx)])
+
+    assert result.matched_by_element == 1
+    assert (777, 888) in FakeMouseController.LAST_INSTANCE.moves
+
+
+def test_exact_wheel_never_loses_a_wheel_unit_to_float_truncation():
+    from memory_asst.player import _exact_wheel
+    for raw in range(-1200, 1201):
+        assert int(_exact_wheel(raw / 120.0) * 120) == raw
+    assert _exact_wheel(1.5) == 1.5 and _exact_wheel(-0.25) == -0.25
+
+
+def test_drag_replays_scrolls_while_the_button_is_held():
+    from memory_asst.events import DragEvent
+    drag = DragEvent(
+        t=0.0, start_x=10, start_y=10, end_x=10, end_y=120, button="left",
+        path=[[0.0, 10, 10], [0.2, 10, 60], [0.4, 10, 120]],
+        scrolls=[[0.1, 10, 30, 0.0, -1.0], [0.3, 10, 90, 0.0, -1.0]],
+    )
+    Player(speed=1000.0, prefer_semantic_target=False).play([drag])
+
+    names = [c[0] for c in FakeMouseController.LAST_INSTANCE.calls]
+    assert names == ["press", "scroll", "scroll", "release"]
+
+
+def test_drag_without_scrolls_field_still_replays_and_old_files_load():
+    from memory_asst.events import DragEvent, event_from_dict
+    d = DragEvent(t=0.0, start_x=1, start_y=1, end_x=9, end_y=9,
+                  path=[[0.0, 1, 1], [0.1, 9, 9]]).to_dict()
+    assert d["scrolls"] == []
+    d.pop("scrolls")
+    evt = event_from_dict(d)
+    assert evt.scrolls == []
+    Player(speed=1000.0, prefer_semantic_target=False).play([evt])
+    assert [c[0] for c in FakeMouseController.LAST_INSTANCE.calls] == ["press", "release"]
+
+
+def test_hold_still_during_a_drag_is_not_shortened_by_playback_speed(monkeypatch):
+    import memory_asst.player as player_mod
+    from memory_asst.events import DragEvent
+    slept = []
+    monkeypatch.setattr(player_mod, "_interruptible_sleep",
+                        lambda s, e: slept.append(s) or False)
+    drag = DragEvent(t=0.0, start_x=1, start_y=1, end_x=1, end_y=500,
+                     path=[[0.0, 1, 1], [0.3, 1, 500], [1.8, 1, 500]])
+    Player(speed=3.0, prefer_semantic_target=False).play([drag])
+
+    assert any(abs(s - 1.5) < 0.01 for s in slept)
+    assert any(abs(s - 0.1) < 0.01 for s in slept)

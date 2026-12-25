@@ -148,3 +148,48 @@ def test_run_hotkey_process_logs_pynput_import_failure(tmp_path, monkeypatch):
 
     log_content = (tmp_path / ".memory_asst" / "hotkey_debug.log").read_text(encoding="utf-8")
     assert "pynput import FAILED in child" in log_content
+
+
+def test_tap_counted_listener_counts_taps_when_windows_gives_no_character(monkeypatch):
+    """Windows delivers Ctrl+Alt+Shift+K with char=None; the listener must
+    recover the letter through pynput's canonical()."""
+    import sys
+    import types
+
+    class Key:
+        def __getattr__(self, name):
+            return name
+    for n in ("ctrl", "ctrl_l", "ctrl_r", "alt", "alt_l", "alt_r", "alt_gr",
+              "shift", "shift_l", "shift_r"):
+        setattr(Key, n, n)
+
+    class KeyCode:
+        def __init__(self, char):
+            self.char = char
+
+    made = {}
+
+    class Listener:
+        def __init__(self, on_press, on_release):
+            made.update(press=on_press, release=on_release)
+
+        def start(self):
+            pass
+
+        def canonical(self, key):
+            return KeyCode("k") if isinstance(key, KeyCode) else key
+
+    keyboard = types.SimpleNamespace(Key=Key, KeyCode=KeyCode, Listener=Listener)
+    monkeypatch.setitem(sys.modules, "pynput", types.SimpleNamespace(keyboard=keyboard))
+    monkeypatch.setitem(sys.modules, "pynput.keyboard", keyboard)
+
+    sent = []
+    queue = types.SimpleNamespace(put=sent.append)
+    hotkey_process._run_tap_counted_listener(queue, "k", "j", "skip_queue", "prev_queue")
+    for mod in ("ctrl", "alt", "shift"):
+        made["press"](mod)
+    made["press"](KeyCode(None))
+    made["press"](KeyCode(None))
+    made["release"]("ctrl")
+
+    assert sent == [("skip_queue", 2)]

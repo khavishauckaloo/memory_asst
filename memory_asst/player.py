@@ -112,6 +112,19 @@ def _interruptible_sleep(seconds: float, stop_event) -> bool:
 _WINDOW_STATE_TOLERANCE_PX = 8
 
 
+def _exact_wheel(v: float) -> float:
+    """pynput sends int(v * 120); float error can truncate a fractional
+    notch (e.g. 7/120 * 120 -> 6.9999) and lose one wheel unit per tick.
+    Nudge only when that would happen; whole/representable values pass through."""
+    try:
+        want = round(v * 120)
+        if int(v * 120) != want:
+            return (want + (0.01 if want > 0 else -0.01)) / 120.0
+    except Exception:
+        pass
+    return v
+
+
 def _window_state_differs(expected: "WindowState", actual: Optional["WindowState"]) -> bool:
     """True if `actual` doesn't match `expected` closely enough to
     call it "the same" -- the comparison _restore_and_check_window
@@ -2311,11 +2324,76 @@ def _resolve_outcome_action(evt, matched: bool) -> str:
     return "run_primary" if matched else "run_fallback"
 
 
+def _rect_center_if_usable(rect) -> Optional[tuple]:
+    """Center of a UI Automation bounding rectangle, or None if the rectangle
+    can't be something a person could actually click: missing, empty (zero
+    width/height) or parked far off-screen. Windows keeps hidden placeholder
+    windows in the automation tree (the Start/Search flyouts, for one) whose
+    rectangle is empty or sits around x/y = -32000 -- landing a click at the
+    "center" of one of those is a click on nothing."""
+    if rect is None:
+        return None
+    try:
+        left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
+    except AttributeError:
+        return None
+    if right - left <= 0 or bottom - top <= 0:
+        return None
+    if left <= -30000 or top <= -30000:
+        return None
+    return ((left + right) // 2, (top + bottom) // 2)
+
+
+def _element_still_at(ctx: Optional[ElementContext], x: int, y: int) -> bool:
+    """True if the very same element recorded in `ctx` is (still) sitting
+    under the recorded point (x, y) right now -- i.e. nothing has moved since
+    recording, so the click can simply go exactly where it was recorded.
+
+    Windows only (needs UI Automation); False everywhere else, and False
+    whenever this can't be determined for any reason -- callers then use
+    their normal element re-location / recorded-coordinates path, so this can
+    only ever add a *more faithful* outcome, never block one."""
+    if ctx is None or ctx.is_empty():
+        return False
+    try:
+        import platform
+        if platform.system() != "Windows":
+            return False
+        import uiautomation as auto  # type: ignore
+        control = auto.ControlFromPoint(x, y)
+        if control is None:
+            return False
+        if ctx.element_name:
+            if getattr(control, "Name", None) != ctx.element_name:
+                return False
+        elif ctx.automation_id:
+            if getattr(control, "AutomationId", None) != ctx.automation_id:
+                return False
+        else:
+            return False
+        role = getattr(control, "ControlTypeName", None)
+        if ctx.element_role and role and role != ctx.element_role:
+            return False
+        return True
+    except Exception:
+        return False
+
+
 def _find_element_position(ctx: ElementContext) -> Optional[tuple]:
     """Best-effort: re-locate an element by name/role and return its
     click point (center of bounding box). Returns None if not found or
     the accessibility layer isn't available -- caller must fall back to
-    raw coordinates in that case."""
+    raw coordinates in that case.
+
+    On Windows the search is limited to the top-level window the click was
+    recorded in (matched by title) rather than the whole desktop, and a
+    match whose rectangle isn't clickable (empty / off-screen) is rejected.
+    Many names exist in several places at once -- "Search" is both the
+    taskbar button and a hidden Search flyout window, "Start" likewise --
+    so an unscoped, unchecked "first control anywhere with this name" can
+    send a click to the wrong place entirely. If the recorded window can't
+    be found, None is returned (recorded coordinates are used) instead of
+    guessing across the whole desktop."""
     if ctx is None or ctx.is_empty():
         return None
     try:
@@ -2323,16 +2401,23 @@ def _find_element_position(ctx: ElementContext) -> Optional[tuple]:
         system = platform.system()
         if system == "Windows":
             import uiautomation as auto  # type: ignore
+            search = {"searchDepth": 10}
+            if ctx.window_title:
+                window = auto.Control(searchDepth=1, Name=ctx.window_title)
+                if not window.Exists(0.5):
+                    return None
+                search["searchFromControl"] = window
             control = None
             if ctx.automation_id:
-                control = auto.ControlFromHandle(0) and auto.WindowControl(
-                    searchDepth=10, AutomationId=ctx.automation_id
-                )
+                found = auto.Control(AutomationId=ctx.automation_id, **search)
+                if found.Exists(0.5):
+                    control = found
             if control is None and ctx.element_name:
-                control = auto.Control(searchDepth=10, Name=ctx.element_name)
-            if control and control.Exists(0.5):
-                rect = control.BoundingRectangle
-                return ((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+                found = auto.Control(Name=ctx.element_name, **search)
+                if found.Exists(0.5):
+                    control = found
+            if control is not None:
+                return _rect_center_if_usable(control.BoundingRectangle)
         # macOS / Linux: left as a documented extension point. Real
         # implementations would search the AX tree / AT-SPI tree for a
         # matching element the same way _find on Windows does above.
@@ -2520,6 +2605,42 @@ class Player:
         self.focus_poll_seconds = focus_poll_seconds
         self.restore_window_state = restore_window_state
         self.on_window_drift = on_window_drift
+
+    def _resolve_scroll_target(self, ctx: Optional[ElementContext], rec_x: int, rec_y: int,
+                               result: "ReplayResult") -> tuple:
+        """Where to place the pointer for one wheel tick. Scrolling moves the
+        content under the pointer, so the recorded element is usually no
+        longer there after the first tick; chasing it with UI lookups would
+        drag the pointer away from the scroll area (and be very slow). If the
+        recorded window is still where it was recorded, scroll at the exact
+        recorded point. Otherwise use the normal semantic resolution."""
+        if self.prefer_semantic_target and ctx is not None and ctx.window_state is not None:
+            try:
+                actual = _get_window_state_multiplatform(rec_x, rec_y)
+                if actual is not None and not _window_state_differs(ctx.window_state, actual):
+                    result.matched_by_coordinates += 1
+                    return (rec_x, rec_y)
+            except Exception:
+                pass
+        return self._resolve_target(ctx, rec_x, rec_y, result)
+
+    def _resolve_target(self, ctx: Optional[ElementContext], rec_x: int, rec_y: int,
+                        result: "ReplayResult") -> tuple:
+        """Where to act for one recorded point. If the recorded element is
+        still under the recorded point nothing has moved, so use the exact
+        recorded coordinates (what the person actually did). Otherwise try
+        to re-locate the element; otherwise fall back to the recorded
+        coordinates. Updates result.matched_by_element/_by_coordinates."""
+        if self.prefer_semantic_target and ctx:
+            if _element_still_at(ctx, rec_x, rec_y):
+                result.matched_by_element += 1
+                return (rec_x, rec_y)
+            pos = _find_element_position(ctx)
+            if pos:
+                result.matched_by_element += 1
+                return pos
+        result.matched_by_coordinates += 1
+        return (rec_x, rec_y)
 
     def _wait_for_focus(self, ctx: Optional[ElementContext], stop_event) -> bool:
         """Returns True if playback should stop (Stop was requested
@@ -2831,6 +2952,9 @@ class Player:
         # wait while still fully honoring it whenever the cursor is
         # actually moving somewhere new.
         last_settled_pos: Optional[tuple] = None
+        # (recorded (x, y), button, resolved position, matched-by-element) of
+        # the click press currently held down -- see the ClickEvent branch.
+        press_target: Optional[tuple] = None
 
         def _settle_if_needed(pos: tuple):
             nonlocal last_settled_pos
@@ -3127,14 +3251,26 @@ class Player:
                         # gap; not yet built.
                         self._restore_and_check_window(evt.context, evt.x, evt.y, i,
                                                          touched_windows, stop_event)
-                        pos = None
-                        if self.prefer_semantic_target and evt.context:
-                            pos = _find_element_position(evt.context)
-                        if pos:
-                            result.matched_by_element += 1
+                        # A click's release goes where its press went:
+                        # re-resolving it separately could land the two
+                        # halves on different spots (a drag, not a click)
+                        # and repeats a slow lookup for no benefit.
+                        if (not evt.pressed and press_target is not None
+                                and press_target[0] == (evt.x, evt.y)
+                                and press_target[1] == evt.button):
+                            pos = press_target[2]
+                            if press_target[3]:
+                                result.matched_by_element += 1
+                            else:
+                                result.matched_by_coordinates += 1
                         else:
-                            pos = (evt.x, evt.y)
-                            result.matched_by_coordinates += 1
+                            before_el = result.matched_by_element
+                            pos = self._resolve_target(evt.context, evt.x, evt.y, result)
+                            if evt.pressed:
+                                press_target = ((evt.x, evt.y), evt.button, pos,
+                                                result.matched_by_element > before_el)
+                        if not evt.pressed:
+                            press_target = None
                         _move_mouse(mouse, pos[0], pos[1])
                         _settle_if_needed(pos)
                         actual = mouse.position
@@ -3202,23 +3338,10 @@ class Player:
                         self._restore_and_check_window(
                             evt.start_context, evt.start_x, evt.start_y, i,
                             touched_windows, stop_event)
-                        start_pos = None
-                        if self.prefer_semantic_target and evt.start_context:
-                            start_pos = _find_element_position(evt.start_context)
-                        if start_pos:
-                            result.matched_by_element += 1
-                        else:
-                            start_pos = (evt.start_x, evt.start_y)
-                            result.matched_by_coordinates += 1
-
-                        end_pos = None
-                        if self.prefer_semantic_target and evt.end_context:
-                            end_pos = _find_element_position(evt.end_context)
-                        if end_pos:
-                            result.matched_by_element += 1
-                        else:
-                            end_pos = (evt.end_x, evt.end_y)
-                            result.matched_by_coordinates += 1
+                        start_pos = self._resolve_target(
+                            evt.start_context, evt.start_x, evt.start_y, result)
+                        end_pos = self._resolve_target(
+                            evt.end_context, evt.end_x, evt.end_y, result)
 
                         btn = {"left": Button.left, "right": Button.right,
                                "middle": Button.middle}.get(evt.button, Button.left)
@@ -3241,11 +3364,36 @@ class Player:
                             path_t0 = evt.path[0][0]
                             prev_t = path_t0
                             interrupted = False
+                            drag_scrolls = sorted(
+                                (s for s in (getattr(evt, "scrolls", None) or []) if len(s) >= 5),
+                                key=lambda s: s[0])
+                            scroll_i = 0
+                            last_xy = (evt.path[0][1], evt.path[0][2])
                             for sample_t, px, py in evt.path[1:]:
                                 if stop_event is not None and stop_event.is_set():
                                     interrupted = True
                                     break
-                                step_gap = max(0.0, (sample_t - prev_t) / max(self.speed, 0.001))
+                                # Wheel ticks that happened during the hold,
+                                # replayed at their recorded moments.
+                                while scroll_i < len(drag_scrolls) and drag_scrolls[scroll_i][0] <= sample_t:
+                                    s_t, _sx, _sy, s_dx, s_dy = drag_scrolls[scroll_i][:5]
+                                    scroll_i += 1
+                                    s_gap = max(0.0, (s_t - prev_t) / max(self.speed, 0.001))
+                                    if s_gap > 0 and _interruptible_sleep(s_gap, stop_event):
+                                        interrupted = True
+                                        break
+                                    mouse.scroll(_exact_wheel(s_dx), _exact_wheel(s_dy))
+                                    prev_t = max(prev_t, s_t)
+                                if interrupted:
+                                    break
+                                # Pointer held still mid-drag means waiting
+                                # for the app (e.g. edge auto-scroll), which
+                                # runs in real time -- don't speed that up.
+                                held_still = (sample_t - prev_t >= 0.2
+                                              and (px, py) == last_xy)
+                                last_xy = (px, py)
+                                step_gap = max(0.0, (sample_t - prev_t)
+                                               / (1.0 if held_still else max(self.speed, 0.001)))
                                 step_gap = max(step_gap, self.min_path_step_seconds)
                                 if step_gap > 0 and _interruptible_sleep(step_gap, stop_event):
                                     interrupted = True
@@ -3259,6 +3407,16 @@ class Player:
                             # right below is about to end the drag wherever
                             # the pointer actually is when Stop was pressed,
                             # not warp it to the recorded endpoint first.
+                            if not interrupted:
+                                while scroll_i < len(drag_scrolls):
+                                    s_t, _sx, _sy, s_dx, s_dy = drag_scrolls[scroll_i][:5]
+                                    scroll_i += 1
+                                    s_gap = max(0.0, (s_t - prev_t) / max(self.speed, 0.001))
+                                    if s_gap > 0 and _interruptible_sleep(s_gap, stop_event):
+                                        interrupted = True
+                                        break
+                                    mouse.scroll(_exact_wheel(s_dx), _exact_wheel(s_dy))
+                                    prev_t = max(prev_t, s_t)
                             if not interrupted:
                                 _move_mouse(mouse, end_pos[0], end_pos[1])
                             last_t = evt.path[-1][0]
@@ -3317,14 +3475,7 @@ class Player:
                         self._restore_and_check_window(
                             evt.context, evt.x, evt.y, i,
                             touched_windows, stop_event)
-                        pos = None
-                        if self.prefer_semantic_target and evt.context:
-                            pos = _find_element_position(evt.context)
-                        if pos:
-                            result.matched_by_element += 1
-                        else:
-                            pos = (evt.x, evt.y)
-                            result.matched_by_coordinates += 1
+                        pos = self._resolve_scroll_target(evt.context, evt.x, evt.y, result)
                         _move_mouse(mouse, pos[0], pos[1])
                         _settle_if_needed(pos)
                         # dx/dy are replayed exactly as recorded --
@@ -3338,7 +3489,7 @@ class Player:
                         # Record section's own info banner
                         # (webui/index.html) for the user-facing
                         # explanation of this.
-                        mouse.scroll(evt.dx, evt.dy)
+                        mouse.scroll(_exact_wheel(evt.dx), _exact_wheel(evt.dy))
                         last_t = evt.t
 
                     elif isinstance(evt, TypedTextEvent):

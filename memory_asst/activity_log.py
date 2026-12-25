@@ -6,27 +6,30 @@ GUI-toolkit or pywebview dependency, same reasoning as gui_helpers.py:
 keeps the actual logging logic testable on its own, and re-usable if
 the front end ever changes again.
 
-Session-only (in memory, not written to disk) unless explicitly
-exported via export_text() -- there was no request to persist logs
-across restarts, and an unbounded on-disk log nobody asked for is its
-own maintenance burden (rotation, cleanup, disk space) that isn't
-worth taking on speculatively.
+When given a file path, every change is written to that file and read
+back on the next start, so the log survives restarting the app. Without
+a path it stays in memory only. The file is bounded by MAX_ENTRIES.
 """
 
 from __future__ import annotations
 
 import itertools
+import json
+import os
 import threading
 from dataclasses import dataclass
 from datetime import datetime
-from typing import List, Optional
+from pathlib import Path
+from typing import Callable, List, Optional
 
-# Caps memory growth over a very long-running session -- a macro tool
-# left open for days doing scheduled/queued runs could otherwise
-# accumulate an unbounded number of entries. Oldest entries are
-# dropped first once this is exceeded; Export still lets you capture
-# a session's history before it would roll off.
-MAX_ENTRIES = 500
+LOG_PATH = Path.home() / ".memory_asst" / "activity_log.json"
+_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+# Caps the log's growth (in memory and on disk) -- a macro tool left
+# doing scheduled/queued runs could otherwise accumulate an unbounded
+# number of entries. Oldest entries are dropped first once this is
+# exceeded; Export lets you keep a copy before they roll off.
+MAX_ENTRIES = 2000
 
 
 @dataclass
@@ -69,10 +72,73 @@ class ActivityLog:
     or Queue, so every mutating method here is protected by a single
     lock rather than assuming single-threaded access."""
 
-    def __init__(self):
+    def __init__(self, path: Optional[Path] = None,
+                 on_change: Optional[Callable[[], None]] = None):
+        self._path = Path(path) if path is not None else None
+        self._on_change = on_change
         self._entries: List[LogEntry] = []
-        self._id_counter = itertools.count(1)
         self._lock = threading.Lock()
+        self._load()
+        self._id_counter = itertools.count(max((e.id for e in self._entries), default=0) + 1)
+
+    def _load(self) -> None:
+        """Reads the saved log. Never raises -- a missing or damaged
+        file must not stop the app from starting."""
+        if self._path is None or not self._path.is_file():
+            return
+        try:
+            saved = json.loads(self._path.read_text(encoding="utf-8"))
+            if not isinstance(saved, list):
+                raise ValueError("not a list")
+        except (OSError, ValueError):
+            try:  # keep the unreadable file instead of overwriting it
+                os.replace(self._path, self._path.with_suffix(".damaged"))
+            except OSError:
+                pass
+            return
+        interrupted = False
+        for item in saved[-MAX_ENTRIES:]:
+            try:
+                entry = LogEntry(
+                    id=int(item["id"]), name=str(item["name"]), action=str(item["action"]),
+                    description=str(item["description"]), section=str(item["section"]),
+                    started_at=datetime.strptime(item["startedAt"], _TIME_FORMAT),
+                    ended_at=(datetime.strptime(item["endedAt"], _TIME_FORMAT)
+                              if item.get("endedAt") else None),
+                    status=str(item["status"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            # Nothing can still be running from a previous session.
+            if entry.status == "in_progress":
+                entry.status = "cancelled"
+                entry.description = (entry.description + " " if entry.description else "") + (
+                    "Interrupted: the app closed before this finished.")
+                interrupted = True
+            self._entries.append(entry)
+        if interrupted:
+            with self._lock:
+                self._save_locked()
+
+    def _save_locked(self) -> None:
+        """Writes the whole log. Caller holds self._lock. A failed write
+        must never break the work being logged."""
+        if self._path is None:
+            return
+        temp = self._path.with_suffix(".tmp")
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            temp.write_text(json.dumps([e.to_dict() for e in self._entries]), encoding="utf-8")
+            os.replace(temp, self._path)
+        except OSError:
+            pass
+
+    def _changed(self) -> None:
+        if self._on_change is not None:
+            try:
+                self._on_change()
+            except Exception:
+                pass
 
     def start(self, name: str, action: str, description: str, section: str) -> int:
         entry = LogEntry(
@@ -87,6 +153,8 @@ class ActivityLog:
             self._entries.append(entry)
             if len(self._entries) > MAX_ENTRIES:
                 self._entries = self._entries[-MAX_ENTRIES:]
+            self._save_locked()
+        self._changed()
         return entry.id
 
     def finish(self, entry_id: int, status: str, description: Optional[str] = None) -> None:
@@ -97,7 +165,11 @@ class ActivityLog:
                     entry.status = status
                     if description is not None:
                         entry.description = description
-                    return
+                    self._save_locked()
+                    break
+            else:
+                return
+        self._changed()
 
     def append_description(self, entry_id: int, extra_text: str) -> None:
         """Adds to an entry's description after it was already
@@ -118,7 +190,11 @@ class ActivityLog:
                 if entry.id == entry_id:
                     entry.description = (
                         f"{entry.description} {extra_text}" if entry.description else extra_text)
-                    return
+                    self._save_locked()
+                    break
+            else:
+                return
+        self._changed()
 
     def log_instant(self, name: str, action: str, description: str, section: str,
                      status: str = "completed") -> int:
@@ -135,6 +211,14 @@ class ActivityLog:
             return list(reversed(self._entries))
 
     def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._save_locked()
+        self._changed()
+
+    def forget(self) -> None:
+        """Empties the in-memory log without writing anything -- for
+        Reset Account, which has just deleted the whole data folder."""
         with self._lock:
             self._entries.clear()
 

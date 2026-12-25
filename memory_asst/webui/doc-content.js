@@ -154,8 +154,6 @@ const DOC_SECTIONS = [
         would do (including which conditional branch or loop iteration runs) without moving the
         mouse or pressing anything for real. Useful for confirming a task with conditions or
         loops still makes sense before running it live.</td></tr>
-      <tr><td>SAVE TO QUEUE</td><td>Adds this task to a Queue instead of running it now &mdash;
-        see <a href="#queue-schedule">Queue &amp; Scheduling</a>.</td></tr>
     </table>
     <h2>Playback tuning</h2>
     <p>These settings apply to Play, Queue, and Preview alike &mdash; click SAVE SETTINGS for a
@@ -593,16 +591,17 @@ ELSE:
     <h2>Queue</h2>
     <p>
       Runs a set of tasks back to back, one after another, in priority order (see each task's
-      own Task priority, set when recording or editing it). Build a queue from the Play
-      section's own SAVE TO QUEUE button, or by selecting tasks directly here.
+      own Task priority, set when recording or editing it). Build a queue with CREATE EMPTY
+      QUEUE: name it, pick its priority and tick the recorded tasks to add.
     </p>
     <img class="doc-img" src="doc-images/queue-section.png" alt="The Queue section" />
     <div class="doc-img-caption">The Queue section.</div>
     <table class="doc-table">
       <tr><th>Button</th><th>What it does</th></tr>
       <tr><td>Change task order</td><td>Type two positions and SAVE to swap those two tasks'
-        own place in the queue.</td></tr>
-      <tr><td>DELETE TASKS</td><td>Removes the checked tasks from this queue.</td></tr>
+        own place in the queue. A saved queue keeps the new order.</td></tr>
+      <tr><td>DELETE (on a task)</td><td>Removes that task from this queue after you confirm. The
+        recorded task itself is kept.</td></tr>
       <tr><td>PLAY TASKS</td><td>Runs the whole queue from the top.</td></tr>
       <tr><td>STOP TASKS</td><td>Ends the run immediately.</td></tr>
       <tr><td>PAUSE / RESUME</td><td>Pauses at the current task's own next clean step.</td></tr>

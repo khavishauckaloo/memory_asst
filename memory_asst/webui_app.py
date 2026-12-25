@@ -107,6 +107,7 @@ from .gui_helpers import shift_event_times as _shift_event_times
 from .gui_helpers import swap_adjacent_events as _swap_adjacent_events
 from .gui_helpers import swap_event_spans as _swap_event_spans
 from .gui_helpers import gap_before_event as _gap_before_event
+from . import activity_log as _activity_log
 from .activity_log import ActivityLog
 from .hotkey_process import run_hotkey_process
 from .diagnostics import log_lifecycle_event as _log_hotkey_lifecycle_event_impl
@@ -117,14 +118,13 @@ from .paths import set_play_recordings_dir_override as _set_play_recordings_dir_
 
 
 def _effective_play_recordings_dir() -> Path:
-    """Same idea as paths.py's own effective_play_recordings_dir, but
-    reading THIS module's own PLAY_RECORDINGS_DIR name rather than
-    paths.py's -- existing tests monkeypatch webui_app.PLAY_RECORDINGS_
-    DIR directly (see test_screen_recording_section.py's own
-    recordings_dir fixture) to point discovery at an isolated temp
-    dir; reading paths.PLAY_RECORDINGS_DIR here instead would silently
-    stop honoring that patch. player.py (a different module, no such
-    test patching pattern) still uses paths.py's own version directly."""
+    """Where recordings are kept and listed from. Reads THIS module's
+    own PLAY_RECORDINGS_DIR name so tests can point it elsewhere."""
+    return PLAY_RECORDINGS_DIR
+
+
+def _export_recordings_dir() -> Path:
+    """The folder the Screen Recording section's Export copies into."""
     override = _ui_settings.get("screen_recording_save_dir")
     if override:
         try:
@@ -132,6 +132,51 @@ def _effective_play_recordings_dir() -> Path:
         except (TypeError, ValueError):
             pass
     return PLAY_RECORDINGS_DIR
+
+
+def _free_path(path: Path) -> Path:
+    """path, or "name (2).ext" etc. so nothing is ever overwritten."""
+    candidate, n = path, 2
+    while candidate.exists():
+        candidate = path.with_name(f"{path.stem} ({n}){path.suffix}")
+        n += 1
+    return candidate
+
+
+# Left in a task's folder once its debug recording has been added to the
+# Screen Recording list, so deleting it there doesn't bring it back.
+_DEBUG_LISTED_MARKER = ".listed_in_screen_recordings"
+
+
+def _list_debug_recording(task_dir: Path, details: Optional[dict] = None) -> None:
+    """Adds a task's "screen record for debugging" video to the Screen
+    Recording list. The task keeps its own recording.mp4; the list gets
+    a hard link (a copy where links aren't possible), so renaming or
+    deleting it there never affects the task."""
+    video = task_dir / "recording.mp4"
+    marker = task_dir / _DEBUG_LISTED_MARKER
+    try:
+        stat = video.stat()
+        if stat.st_size == 0:
+            return
+        signature = f"{stat.st_size}:{int(stat.st_mtime)}"
+        if marker.is_file() and marker.read_text() == signature:
+            return
+        folder = _effective_play_recordings_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H-%M-%S")
+        target = _free_path(folder / f"{task_dir.name} {stamp}.mp4")
+        try:
+            os.link(video, target)
+        except OSError:
+            shutil.copy2(video, target)
+        meta = {"taskName": task_dir.name, "source": "debug", **(details or {})}
+        target.with_suffix(".json").write_text(json.dumps(meta))
+        marker.write_text(signature)
+    except OSError:
+        pass  # never let listing a video break saving or showing anything
+
+
 from .platform_setup import ensure_dpi_awareness
 from .recorder import Recorder, normalize_event_timings, _MODIFIER_CANONICAL
 from .task import Task
@@ -429,6 +474,7 @@ def _discover_screen_recordings() -> list:
             "qualityIndex": meta.get("qualityIndex"),
             "fixedDurationSeconds": meta.get("fixedDurationSeconds"),
             "taskName": meta.get("taskName"),
+            "source": meta.get("source"),
         })
     recordings.sort(key=lambda r: r["createdAt"], reverse=True)
     return recordings
@@ -576,6 +622,100 @@ def _outcome_choices_need_static_location(result: dict) -> bool:
     needs_static = (result.get("on_found") == "click_static"
                      or result.get("on_not_found") == "click_static")
     return needs_static and not result.get("fallback_actions")
+
+
+def _sounddevice_available() -> bool:
+    """True if the optional `sounddevice` package (and the PortAudio library
+    it needs) can actually be loaded -- used by the Record tab to tell the
+    person up front, instead of the microphone list just coming up empty
+    with no explanation."""
+    try:
+        _screen_recorder._sd()
+        return True
+    except Exception:
+        return False
+
+
+def _install_sounddevice_blocking() -> "tuple[bool, str]":
+    """Installs the `sounddevice` package into the same Python this app is
+    running in (what typing `pip install sounddevice` in a terminal would
+    do), so a non-technical person can just press a button. Returns
+    (ok, message) -- message is empty on success, otherwise a short,
+    plain-English reason."""
+    import subprocess  # noqa: PLC0415
+    if getattr(sys, "frozen", False):
+        return False, ("This packaged copy of memory_asst can't install extra "
+                       "components itself. Please reinstall memory_asst with "
+                       "screen recording support.")
+    cmd = [sys.executable, "-m", "pip", "install",
+           "--disable-pip-version-check", "sounddevice"]
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW  # no console flash
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=300, **kwargs)
+    except subprocess.TimeoutExpired:
+        return False, ("The install took too long and was stopped. Check your "
+                       "internet connection and try again.")
+    except Exception as e:
+        return False, f"Couldn't start the installer ({e})."
+    if proc.returncode == 0:
+        return True, ""
+    output = (proc.stderr or "") + (proc.stdout or "")
+    low = output.lower()
+    if "externally-managed-environment" in low or "externally managed" in low:
+        return False, ("Your Python installation is managed by the operating "
+                       "system, so memory_asst can't add to it. Use the "
+                       "manual option below instead.")
+    if any(k in low for k in ("connection", "network", "temporary failure",
+                              "could not find a version", "no matching distribution",
+                              "timed out", "name resolution")):
+        return False, ("Couldn't download sounddevice. Check your internet "
+                       "connection and try again.")
+    lines = [ln.strip() for ln in output.splitlines() if ln.strip()]
+    detail = f" Details: {lines[-1][:200]}" if lines else ""
+    return False, ("Couldn't install sounddevice automatically. Try the "
+                   "manual option below." + detail)
+
+
+def _no_events_message(mouse_events: bool, keyboard_events: bool,
+                       mouse_movements: bool) -> str:
+    """The "nothing was saved" message for a recording that captured no
+    events, worded for the exact capture options that were on -- so it
+    points at the real reason (an unticked option, or activity that option
+    doesn't cover) instead of always asking whether the person interacted
+    with anything."""
+    if not mouse_events and not keyboard_events:
+        return (
+            "Nothing was saved because both 'Record mouse events' and "
+            "'Record keyboard events' were unticked, so no clicks, "
+            "movements or key presses were captured. Tick at least one "
+            "of them and record again.")
+    if mouse_events and not keyboard_events:
+        seen = ("no mouse activity (clicks, scrolling or movement) was detected"
+                if mouse_movements else
+                "no mouse clicks or scrolling were detected (moving the mouse "
+                "around isn't recorded either, because 'Record mouse movements' "
+                "is unticked)")
+        return (
+            "Nothing was saved. 'Record keyboard events' was unticked, so "
+            "anything you typed was ignored, and " + seen + ". Tick 'Record "
+            "keyboard events' to capture typing, or click or scroll in another "
+            "window while recording.")
+    if keyboard_events and not mouse_events:
+        return (
+            "Nothing was saved. 'Record mouse events' was unticked, so mouse "
+            "clicks, scrolling and movement were ignored, and no key presses "
+            "were detected. Tick 'Record mouse events' to capture the mouse, "
+            "or type in another window while recording.")
+    msg = ("No events were captured (did you interact with anything while "
+           "recording?). Nothing was saved. Clicks and typing inside the "
+           "memory_asst window itself aren't recorded, so use another window.")
+    if not mouse_movements:
+        msg += (" Moving the mouse around is only recorded when 'Record mouse "
+                "movements' is ticked.")
+    return msg
 
 
 class Api:
@@ -1016,6 +1156,10 @@ class Api:
         # anyway. Refreshed on demand via refresh_microphones() (called
         # from the frontend when the Record screen is shown).
         self._microphones_cache: list = _screen_recorder.list_microphones()
+        self._sounddevice_available: bool = _sounddevice_available()
+        self._sounddevice_install_active = False
+        self._sounddevice_install_error = ""
+        self._sounddevice_install_toast = ""
         # Defaults to the system default mic (per spec: "this radio
         # should always be default unless user select another radio
         # button") -- found by scanning the cache we just populated,
@@ -1172,7 +1316,9 @@ class Api:
         # -- Logs section state -- the ActivityLog itself is written to
         # from worker threads across every other section; this is just
         # the little bit of extra state the Logs *screen* itself needs.
-        self._log = ActivityLog()
+        self._log_push_lock = threading.Lock()
+        self._log_push_pending = False
+        self._log = ActivityLog(_activity_log.LOG_PATH, on_change=self._on_log_changed)
         self._log_export_error = ""     # one-shot -- see export_log's own _clear_toast_soon calls
         self._log_export_toast = ""     # one-shot success message
         self._log_clear_toast = ""      # one-shot success/info message -- see _log_clear_toast_kind
@@ -1335,6 +1481,7 @@ class Api:
         self._task_queue: list = []
         self._current_queue_name: Optional[str] = None  # set on save/load, shown read-only
         self._current_queue_path: Optional[Path] = None  # set on save/load, drives the picker's "selected" highlight
+        self._current_queue_priority: str = _DEFAULT_PRIORITY  # of the saved/loaded queue
         self._queue_playing = False
         self._queue_active_position = 0   # 1-based position currently running, 0 if none
         self._queue_thread: Optional[threading.Thread] = None
@@ -2005,6 +2152,7 @@ class Api:
             if _auth.AUTH_DIR.is_dir():
                 shutil.rmtree(_auth.AUTH_DIR)
             reset_ok = True
+            self._log.forget()
         except OSError as e:
             reset_ok = False
             reset_error = f"Some files couldn't be deleted: {e}"
@@ -3023,6 +3171,11 @@ class Api:
             "audioMode": self._pending_audio_mode,
             "micDeviceIndex": self._pending_mic_device_index,
             "microphones": self._list_microphones_state(),
+            "sounddeviceAvailable": self._sounddevice_available,
+            "sounddeviceInstallSupported": not getattr(sys, "frozen", False),
+            "sounddeviceInstallActive": self._sounddevice_install_active,
+            "sounddeviceInstallError": self._sounddevice_install_error,
+            "sounddeviceInstallToast": self._sounddevice_install_toast,
             "framerateMin": _screen_recorder.MIN_FRAMERATE,
             "framerateMax": _screen_recorder.MAX_FRAMERATE,
             "framerate": self._pending_framerate,
@@ -3064,6 +3217,7 @@ class Api:
         the device list reflects whatever's actually plugged in right
         now without querying PortAudio on every single state push (see
         the comment on _microphones_cache in __init__)."""
+        self._sounddevice_available = _sounddevice_available()
         try:
             self._microphones_cache = _screen_recorder.list_microphones()
         except Exception:
@@ -3130,6 +3284,51 @@ class Api:
 
         threading.Thread(target=worker, daemon=True).start()
         return {"ok": True}
+
+    def install_sounddevice(self):
+        """The Record tab's "Install sounddevice" button: runs the pip
+        install in a background thread (returns immediately), then
+        re-checks whether sounddevice loads and refreshes the microphone
+        list. Same push / poll shape as download_ffmpeg above;
+        get_sounddevice_install_status below is the pollable version for
+        a remote/web session."""
+        if self._sounddevice_install_active:
+            return {"ok": False}
+        self._sounddevice_install_active = True
+        self._sounddevice_install_error = ""
+        self._push_record_state()
+
+        def worker():
+            ok, message = _install_sounddevice_blocking()
+            if ok:
+                import importlib  # noqa: PLC0415
+                importlib.invalidate_caches()  # let this running app see the new package
+            self._sounddevice_install_active = False
+            if not ok:
+                self._sounddevice_install_error = message
+            elif _sounddevice_available():
+                self.refresh_microphones()  # re-checks + pushes state
+                self._sounddevice_install_toast = (
+                    "sounddevice installed. Microphone audio is ready to use.")
+                self._clear_toast_soon("_sounddevice_install_toast")
+            else:
+                self._sounddevice_install_error = (
+                    "sounddevice was installed, but it can't load yet. Please "
+                    "restart memory_asst and try again.")
+            self._push_record_state()
+
+        threading.Thread(target=worker, daemon=True).start()
+        return {"ok": True}
+
+    def get_sounddevice_install_status(self):
+        """Read-only snapshot of the same install fields recordState
+        carries, for app.js to poll from a remote/web session (see
+        install_sounddevice's docstring)."""
+        return {
+            "active": self._sounddevice_install_active,
+            "error": self._sounddevice_install_error,
+            "available": self._sounddevice_available,
+        }
 
     def get_ffmpeg_download_status(self):
         """A plain, read-only snapshot of the same download-progress
@@ -3342,6 +3541,18 @@ class Api:
             self._record_error = "Select a task priority."
             self._push_record_state()
             return {"ok": False}
+        # Both delay fields accept whole numbers of seconds only -- no
+        # decimals, no negatives (checked before anything else is set up,
+        # so a rejected value never starts a recording). A blank field
+        # falls through to _parse_delay's own existing message below.
+        for _raw_delay in (delay_before_str, delay_after_str):
+            _raw_delay = (_raw_delay or "").strip()
+            if _raw_delay and not (_raw_delay.isascii() and _raw_delay.isdigit()):
+                self._record_error = (
+                    "Please enter whole numbers only (no decimals or negative numbers) "
+                    "in Delay before recording and Delay after recording.")
+                self._push_record_state()
+                return {"ok": False}
         try:
             delay_before = _parse_delay(delay_before_str, "Delay before recording")
             delay_after = _parse_delay(delay_after_str, "Delay after recording")
@@ -3434,21 +3645,13 @@ class Api:
                 audio_mode=self._pending_audio_mode,
                 mic_device_index=self._pending_mic_device_index,
             )
-            ok, message = self._screen_recorder.start()
-            if not ok:
-                self._record_error = f"Could not start screen recording: {message}"
-                self._screen_recorder = None
-                shutil.rmtree(self._pending_task_dir, ignore_errors=True)
-                self._push_record_state()
-                return {"ok": False}
-            if message:  # started, but degraded (e.g. no audio device found)
-                self._screen_record_warning = message
+            # Capture itself is NOT started here: the screen recording
+            # must only contain what happens from the moment the real
+            # recording begins until it ends, not the "Delay before
+            # recording" countdown. It is started in
+            # _actually_start_recording, once the countdown has finished.
 
         self._counting_down = True
-        # The countdown is captured by the screen recording too (it
-        # starts here, not in _actually_start_recording) -- per this
-        # feature's own spec, watching the countdown back is useful
-        # context ("was I actually on the right window when it began?").
         self._record_status = "Recording will begin... switch to the window you want to record."
         self._record_log_id = self._log.start(
             name, "Record", f"Delay before: {delay_before:g}s, delay after: {delay_after:g}s.",
@@ -3591,6 +3794,23 @@ class Api:
             self._pending_recorded_desktop_size = list(size) if size is not None else None
         except Exception:
             self._pending_recorded_desktop_size = None
+        # Start the (optional) debug screen recording only now that the
+        # countdown is over, so the saved video begins exactly where the
+        # recording begins. Started just before the event recorder so
+        # the video never misses the first actions.
+        if self._screen_recorder is not None:
+            try:
+                ok, message = self._screen_recorder.start()
+            except Exception as e:
+                ok, message = False, str(e)
+            if not ok:
+                # The countdown is already over, so rather than throw
+                # the whole recording away, carry on without video and
+                # say so (shown in the Record screen's warning line).
+                self._screen_record_warning = f"Could not start screen recording: {message}"
+                self._screen_recorder = None
+            elif message:  # started, but degraded (e.g. no audio device found)
+                self._screen_record_warning = message
         self._recorder = Recorder(
             capture_mouse_moves=self._pending_record_mouse_movements,
             capture_mouse_events=self._pending_record_mouse_events,
@@ -3679,9 +3899,10 @@ class Api:
                 if _display_server.is_wayland():
                     self._record_error = _display_server.wayland_message("record")
                 else:
-                    self._record_error = (
-                        "No events were captured (did you interact with anything "
-                        "while recording?). Nothing was saved." + stuck_note)
+                    self._record_error = _no_events_message(
+                        self._pending_record_mouse_events,
+                        self._pending_record_keyboard_events,
+                        self._pending_record_mouse_movements) + stuck_note
                 self._record_status = ""
                 self._abort_screen_recording()  # nothing to debug-record either
                 if self._record_log_id is not None:
@@ -3751,6 +3972,14 @@ class Api:
                 else:
                     video_note = f" (screen recording failed: {message})"
             self._pending_task_dir = None
+            if (task_dir / "recording.mp4").is_file():
+                _list_debug_recording(task_dir, {
+                    "framerate": self._pending_framerate,
+                    "qualityIndex": self._pending_quality_index,
+                    "audioMode": self._pending_audio_mode,
+                })
+                self._screen_recordings_cache = _discover_screen_recordings()
+                self._push_screen_recording_state()
             # The new recording is genuinely, successfully saved as of
             # task.save() above -- the old version (if this was a
             # re-record) is no longer needed. See _actually_start_
@@ -3901,10 +4130,29 @@ class Api:
                 return {"ok": False}
         if self._recorder.is_paused:
             self._recorder.resume()
+            # The debug screen recording (if enabled) is paused/resumed
+            # together with the event recorder, so what happens while
+            # paused isn't captured in recording.mp4 either. Done AFTER
+            # the event recorder so event capture is never delayed by
+            # ffmpeg starting up. A no-op if the event recorder was
+            # paused by something else (Screen IR/OCR) rather than here.
+            if self._screen_recorder is not None:
+                try:
+                    ok, message = self._screen_recorder.resume()
+                except Exception as e:
+                    ok, message = False, str(e)
+                if not ok:
+                    self._screen_record_warning = (
+                        f"Screen recording could not resume after pause: {message}")
             self._record_status = ""
             self._play_sound_async(_sound.play_resume_sound)
         else:
             self._recorder.pause()
+            if self._screen_recorder is not None:
+                try:
+                    self._screen_recorder.pause()
+                except Exception:
+                    pass
             self._record_status = "Paused."
             self._play_sound_async(_sound.play_pause_sound)
         self._push_record_state()
@@ -4189,6 +4437,9 @@ class Api:
         self._playback_verify_focus = settings["verify_focus"]
         self._playback_restore_window_state = settings["restore_window_state"]
         self._playback_settings_toast = "Playback settings saved."
+        self._log.log_instant(
+            "", "Save Playback Settings",
+            f"Click delay {settings['settle_ms']} ms, speed {settings['speed']}x.", "play")
         self._show_floating_toast(self._playback_settings_toast, kind="success")
         self._push_play_state()
         self._clear_toast_soon("_playback_settings_toast")  # one-shot
@@ -4210,6 +4461,7 @@ class Api:
         self._playback_verify_focus = settings["verify_focus"]
         self._playback_restore_window_state = settings["restore_window_state"]
         self._playback_settings_toast = "Playback settings reset to defaults."
+        self._log.log_instant("", "Reset Playback Settings", "Reset to defaults.", "play")
         self._push_play_state()
         self._clear_toast_soon("_playback_settings_toast")  # one-shot
         return {"ok": True}
@@ -4848,6 +5100,10 @@ class Api:
         })
 
         self._play_queue_toast = "Added to queue."
+        try:
+            self._append_to_saved_queue(self._task_queue[-1])
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self._play_queue_toast = f"Added to queue, but could not save it: {e}"
         self._log.log_instant(self._play_loaded_task.name, "Save to Queue",
                                f"{parsed['repeat_count']} loop(s).", "play")
         self._push_play_state()
@@ -5309,7 +5565,13 @@ class Api:
             summary = "Stopped."
         self._last_play_summary = summary
         if self._play_log_id is not None:
-            status = "completed" if result is not None else "cancelled"
+            # A stopped run still returns a result, so also check whether
+            # anything (Stop button, hotkey, stop time, app closing) cut
+            # it off. Only a run that ended by itself is "completed".
+            stopped = self._play_stop_event is not None and self._play_stop_event.is_set()
+            status = "completed" if result is not None and not stopped else "cancelled"
+            if stopped and summary.startswith("Done:"):
+                summary = "Stopped:" + summary[len("Done:"):]
             # append_description (not finish's own description=
             # override) -- preserves whatever was already there (the
             # loop count set when this entry started, plus a screen
@@ -8475,36 +8737,26 @@ class Api:
     # loads a selection for preview rather than only checking it off.
 
     def choose_screen_recording_save_dir(self):
-        """Opens a native folder picker (same webview.FileDialog
-        pattern export_task/import_task use for files) letting the
-        user override where future screen recordings get saved -- see
-        paths.py's effective_play_recordings_dir/
-        set_play_recordings_dir_override. Takes effect immediately for
-        the NEXT recording; anything already saved under the old
-        location stays there (this never moves existing files)."""
+        """Opens a native folder picker for the folder Export copies
+        recordings into. Choosing it saves nothing by itself."""
         if self._window is None:
             return {"ok": False}
         result = self._window.create_file_dialog(
-            webview.FileDialog.FOLDER, directory=str(_effective_play_recordings_dir()))
+            webview.FileDialog.FOLDER, directory=str(_export_recordings_dir()))
         if not result:
             return {"ok": False}
         chosen = result[0] if isinstance(result, (list, tuple)) else result
         _set_play_recordings_dir_override(chosen)
-        self._screen_recordings_cache = _discover_screen_recordings()
-        self._screen_recording_action_toast = f"Screen recordings will now save to: {chosen}"
+        self._screen_recording_action_toast = (
+            f"Export folder set to: {chosen}. Select recordings and press Export to save them there.")
         self._push_screen_recording_state()
         self._clear_toast_soon("_screen_recording_action_toast")
         return {"ok": True}
 
     def reset_screen_recording_save_dir(self):
-        """Reverts to the app's own default location (PLAY_RECORDINGS_
-        DIR) -- clears the override rather than setting it back to that
-        path explicitly, so a future change to the app's own default
-        is picked up automatically rather than staying pinned to
-        whatever the default happened to be when Reset was clicked."""
+        """Reverts the export folder to PLAY_RECORDINGS_DIR."""
         _set_play_recordings_dir_override(None)
-        self._screen_recordings_cache = _discover_screen_recordings()
-        self._screen_recording_action_toast = "Reset to the default save location."
+        self._screen_recording_action_toast = "Reset to the default folder."
         self._push_screen_recording_state()
         self._clear_toast_soon("_screen_recording_action_toast")
         return {"ok": True}
@@ -8553,26 +8805,30 @@ class Api:
             return {"ok": True, "remoteDownload": True, "filename": filename,
                     "contentBase64": base64.b64encode(zip_bytes).decode("ascii")}
 
-        result = self._window.create_file_dialog(
-            webview.FileDialog.SAVE,
-            directory=str(Path.home()),
-            save_filename=filename,
-            file_types=("Zip archive (*.zip)", "All files (*.*)"),
-        )
-        if not result:
-            return {"ok": False}
-        save_path = Path(result[0] if isinstance(result, (list, tuple)) else result)
+        folder = _export_recordings_dir()
+        copied = 0
         try:
-            save_path.write_bytes(zip_bytes)
+            folder.mkdir(parents=True, exist_ok=True)
+            for p in existing:
+                if p.parent.resolve() == folder.resolve():
+                    continue  # already saved in that folder
+                shutil.copy2(p, _free_path(folder / p.name))
+                copied += 1
         except OSError as e:
             self._screen_recording_action_error = f"Could not export recording(s): {e}"
             self._push_screen_recording_state()
             return {"ok": False}
 
-        self._screen_recording_action_toast = f"{len(existing)} recording(s) exported to {save_path.name}."
+        if not copied:
+            self._screen_recording_action_toast = f"Already saved in {folder}."
+            self._push_screen_recording_state()
+            self._clear_toast_soon("_screen_recording_action_toast")
+            return {"ok": True}
+
+        self._screen_recording_action_toast = f"{copied} recording(s) exported to {folder}."
         self._log.log_instant(
             existing[0].stem if len(existing) == 1 else f"{len(existing)} recording(s)",
-            "Export Screen Recording(s)", f"Exported {len(existing)} recording(s) to {save_path.name}.",
+            "Export Screen Recording(s)", f"Exported {copied} recording(s) to {folder}.",
             "screen_recording")
         self._push_screen_recording_state()
         self._push_log_state()
@@ -8587,6 +8843,12 @@ class Api:
         (and captured a new recording) or a file renamed/deleted here
         moments ago should be reflected the next time this picker is
         opened, not frozen at app-launch time."""
+        # Also picks up debug recordings made before they were listed here.
+        if RECORDINGS_DIR.is_dir():
+            busy = {self._pending_task_dir, self._pending_task_dir_backup}
+            for task_dir in RECORDINGS_DIR.iterdir():
+                if task_dir.is_dir() and task_dir not in busy:
+                    _list_debug_recording(task_dir)
         self._screen_recordings_cache = _discover_screen_recordings()
         self._push_screen_recording_state()
         return {"ok": True}
@@ -8735,8 +8997,8 @@ class Api:
             "loadedName": self._screen_recording_loaded_path.stem
                           if self._screen_recording_loaded_path else "",
             "videoUrl": video_url,
-            "saveDir": str(_effective_play_recordings_dir()),
-            "isDefaultSaveDir": _effective_play_recordings_dir() == PLAY_RECORDINGS_DIR,
+            "saveDir": str(_export_recordings_dir()),
+            "isDefaultSaveDir": _export_recordings_dir() == PLAY_RECORDINGS_DIR,
             "defaultSaveDir": str(PLAY_RECORDINGS_DIR),
         }
 
@@ -8756,6 +9018,25 @@ class Api:
 
     def _push_log_state(self):
         self._push("renderLogState", self._log_state_dict())
+
+    def _on_log_changed(self):
+        """Refreshes the Logs tab after any entry changes. Deferred to
+        its own thread because entries are often written while another
+        lock is held, and batched so a burst gives one refresh."""
+        if getattr(self, "_window", None) is None:
+            return
+        with self._log_push_lock:
+            if self._log_push_pending:
+                return
+            self._log_push_pending = True
+        timer = threading.Timer(0.15, self._flush_log_push)
+        timer.daemon = True
+        timer.start()
+
+    def _flush_log_push(self):
+        with self._log_push_lock:
+            self._log_push_pending = False
+        self._push_log_state()
 
     def clear_log(self):
         # Honest outcome instead of a blanket "Log cleared." regardless
@@ -8819,7 +9100,7 @@ class Api:
             return {"ok": False}
         path = Path(result[0] if isinstance(result, (list, tuple)) else result)
         try:
-            path.write_text(text)
+            path.write_text(text, encoding="utf-8")
         except OSError as e:
             self._log_export_error = f"Could not export log: {e}"
             self._push_log_state()
@@ -8897,9 +9178,11 @@ class Api:
             # Only shown once there's actually a queue to name -- an
             # empty queue showing a leftover name from whatever was
             # last loaded/saved would be misleading.
-            "queueName": self._current_queue_name if self._task_queue else None,
-            "loadedPath": str(self._current_queue_path)
-                          if (self._task_queue and self._current_queue_path) else "",
+            # A saved queue with no tasks is still a loaded queue.
+            "queueName": self._current_queue_name
+                         if (self._task_queue or self._current_queue_path) else None,
+            "loadedPath": str(self._current_queue_path) if self._current_queue_path else "",
+            "queuePriority": self._current_queue_priority,
             # Reordering/deleting a queue that's mid-run out from under
             # itself would be a real correctness hazard (the running
             # entry's own index could shift while it's being read) --
@@ -8935,6 +9218,13 @@ class Api:
             return {"ok": False}
 
         _swap_list_positions(self._task_queue, pos1, pos2)
+        try:
+            self._save_queue_order()
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            _swap_list_positions(self._task_queue, pos1, pos2)  # nothing was saved
+            self._queue_reorder_error = f"Could not save the new order: {e}"
+            self._push_queue_state()
+            return {"ok": False}
         self._queue_reorder_toast = "Task order updated."
         self._log.log_instant(self._current_queue_name or "Unsaved queue", "Reorder Queue",
                                f"Swapped positions {pos1} and {pos2}.", "queue")
@@ -8970,6 +9260,13 @@ class Api:
         # Deleting from highest position to lowest so earlier removals
         # don't shift the indices of positions still queued for deletion.
         queue_name_for_log = self._current_queue_name or "Unsaved queue"
+        # Persist first: if the saved queue can't be rewritten, nothing changes.
+        try:
+            self._remove_from_saved_queue([self._task_queue[p - 1] for p in unique_positions])
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self._queue_delete_error = f"Could not update the saved queue: {e}"
+            self._push_queue_state()
+            return {"ok": False}
         for p in unique_positions:
             del self._task_queue[p - 1]
         if not self._task_queue:
@@ -9242,26 +9539,30 @@ class Api:
         done_event.set()
         watcher.join(timeout=1)
         self._queue_current_entry_stop_event = None
-        # Aborted by the global "Stop Tasks", or by a Skip/Previous jump
-        # cutting this entry's turn short -> cancelled; anything else
-        # (finished all loops, or this entry's own stop-at deadline
-        # arrived) counts as this entry's turn having concluded
-        # naturally, same distinction the queue worker itself makes for
-        # red/green.
-        status = "cancelled" if (queue_stop_event.is_set() or self._queue_skip_requested) else "completed"
+        # Cut short by "Stop Tasks", a Skip/Previous jump or this entry's
+        # own stop time -> cancelled. Only an entry that finished all its
+        # loops by itself is "completed".
+        cut_short = (entry_stop_event.is_set() or queue_stop_event.is_set()
+                     or self._queue_skip_requested)
+        status = "cancelled" if cut_short else "completed"
         self._log.finish(entry_log_id, status)
         self._push_log_state()
+        return status
 
     def _queue_worker(self, stop_event: threading.Event):
         total = len(self._task_queue)
         index = 0
+        unfinished = set()  # positions cut short or skipped, and not replayed since
         while index < total:
             if stop_event.is_set():
                 break
             entry = self._task_queue[index]
             self._queue_active_position = index + 1
             self._queue_jump_to_index = None  # discard any stale jump before this entry starts
-            self._run_single_queue_entry(entry, stop_event)
+            if self._run_single_queue_entry(entry, stop_event) == "cancelled":
+                unfinished.add(index)
+            else:
+                unfinished.discard(index)
             if stop_event.is_set():
                 break
             entry["completed"] = True
@@ -9278,6 +9579,7 @@ class Api:
                 # rewinding isn't the same as skipping past something.
                 new_index = self._queue_jump_to_index
                 if new_index > index + 1:
+                    unfinished.update(range(index + 1, min(new_index, total)))
                     for skipped_entry in self._task_queue[index + 1:new_index]:
                         skipped_entry["skipped"] = True
                     self._push_queue_state()
@@ -9292,7 +9594,7 @@ class Api:
         self._queue_status = ("Stopped." if stop_event.is_set()
                                else ("All queued tasks finished." if total else ""))
         if self._queue_log_id is not None:
-            status = "cancelled" if stop_event.is_set() else "completed"
+            status = "cancelled" if stop_event.is_set() or unfinished else "completed"
             self._log.finish(self._queue_log_id, status, self._queue_status)
             self._push_log_state()
         # Green (and "skipped") are *live progress* indicators for this
@@ -9416,43 +9718,7 @@ class Api:
         folder_name = _sanitize_folder_name(queue_name)
         target_dir = ensure_saved_queues_dir() / folder_name
         try:
-            if target_dir.exists():
-                shutil.rmtree(target_dir)  # silently overwrite, as requested
-            target_dir.mkdir(parents=True)
-
-            manifest_entries = []
-            for index, entry in enumerate(self._task_queue):
-                task = entry["task"]
-                task_filename = f"{index + 1:02d}_{_sanitize_folder_name(task.name)}.json"
-                task.save(target_dir / task_filename)
-                manifest_entries.append({
-                    "task_file": task_filename,
-                    "repeat_count": entry["repeat_count"],
-                    "start_fields": list(entry["start_fields"]) if entry["start_fields"] else None,
-                    "stop_fields": list(entry["stop_fields"]) if entry["stop_fields"] else None,
-                    # ISO format ("2026-08-18"), not a [y, m, d] list
-                    # like the fields above -- a date round-trips
-                    # through date.fromisoformat() on load with no
-                    # extra parsing, and reads sensibly if anyone ever
-                    # opens this manifest by hand.
-                    "start_date": entry.get("start_date").isoformat()
-                                  if entry.get("start_date") else None,
-                    "stop_date": entry.get("stop_date").isoformat()
-                                 if entry.get("stop_date") else None,
-                })
-            (target_dir / "manifest.json").write_text(json.dumps({
-                # The queue's display name (unsanitized, unlike the
-                # folder itself) and a creation timestamp -- both new
-                # fields added for the Saved Queues picker's name/date
-                # sort (see _discover_saved_queues); a folder saved
-                # before this field existed just falls back to its
-                # folder name and file mtime, so this is purely
-                # additive, no migration needed for existing queues.
-                "name": queue_name,
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                "priority": priority,
-                "entries": manifest_entries,
-            }, indent=2))
+            self._write_saved_queue(target_dir, queue_name, priority, self._task_queue)
         except OSError as e:
             self._queue_save_error = f"Could not save queue: {e}"
             self._push_queue_state()
@@ -9460,6 +9726,7 @@ class Api:
 
         self._current_queue_name = folder_name
         self._current_queue_path = target_dir
+        self._current_queue_priority = priority
         self._queue_save_toast = f"Queue saved as '{folder_name}'."
         self._log.log_instant(folder_name, "Save Queue",
                                f"{len(self._task_queue)} task(s).", "queue")
@@ -9475,6 +9742,160 @@ class Api:
         self._push_schedule_state()
         self._clear_toast_soon("_queue_save_toast")  # one-shot
         return {"ok": True}
+
+    def _write_saved_queue(self, target_dir: Path, queue_name: str, priority: str, entries: list):
+        """Writes (replacing) one saved-queue folder: a copy of each task
+        plus manifest.json. Records each entry's copy name in "saved_file"
+        so a later delete can remove it from disk too."""
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
+        target_dir.mkdir(parents=True)
+
+        manifest_entries = []
+        for index, entry in enumerate(entries):
+            task = entry["task"]
+            task_filename = f"{index + 1:02d}_{_sanitize_folder_name(task.name)}.json"
+            task.save(target_dir / task_filename)
+            entry["saved_file"] = task_filename
+            manifest_entries.append(self._manifest_entry(task_filename, entry))
+        (target_dir / "manifest.json").write_text(json.dumps({
+            # Display name is stored unsanitized (the folder name is not).
+            "name": queue_name,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "priority": priority,
+            "entries": manifest_entries,
+        }, indent=2))
+
+    @staticmethod
+    def _manifest_entry(task_filename: str, entry: dict) -> dict:
+        return {
+            "task_file": task_filename,
+            "repeat_count": entry["repeat_count"],
+            "start_fields": list(entry["start_fields"]) if entry["start_fields"] else None,
+            "stop_fields": list(entry["stop_fields"]) if entry["stop_fields"] else None,
+            # ISO format ("2026-08-18"), read back with date.fromisoformat().
+            "start_date": entry.get("start_date").isoformat()
+                          if entry.get("start_date") else None,
+            "stop_date": entry.get("stop_date").isoformat()
+                         if entry.get("stop_date") else None,
+        }
+
+    def _read_loaded_manifest(self):
+        """(path, data) of the loaded saved queue's manifest, or (None, None)
+        when the queue on screen isn't a saved one."""
+        if self._current_queue_path is None:
+            return None, None
+        path = self._current_queue_path / "manifest.json"
+        if not path.is_file():
+            return None, None
+        return path, json.loads(path.read_text())
+
+    @staticmethod
+    def _write_manifest(path: Path, manifest: dict):
+        tmp = path.with_name("manifest.json.tmp")
+        tmp.write_text(json.dumps(manifest, indent=2))
+        os.replace(tmp, path)
+
+    def _save_queue_order(self):
+        """Writes the on-screen task order to the loaded saved queue."""
+        path, manifest = self._read_loaded_manifest()
+        if path is None:
+            return
+        by_file = {m["task_file"]: m for m in manifest["entries"]}
+        ordered = [by_file.pop(e["saved_file"]) for e in self._task_queue
+                   if e.get("saved_file") in by_file]
+        manifest["entries"] = ordered + list(by_file.values())
+        self._write_manifest(path, manifest)
+
+    def _append_to_saved_queue(self, entry: dict):
+        """Saves a newly added task into the loaded saved queue."""
+        path, manifest = self._read_loaded_manifest()
+        if path is None:
+            return
+        task = entry["task"]
+        number = len(manifest["entries"]) + 1
+        while True:
+            task_filename = f"{number:02d}_{_sanitize_folder_name(task.name)}.json"
+            if not (path.parent / task_filename).exists():
+                break
+            number += 1
+        task.save(path.parent / task_filename)
+        manifest["entries"].append(self._manifest_entry(task_filename, entry))
+        self._write_manifest(path, manifest)
+        entry["saved_file"] = task_filename
+
+    def _remove_from_saved_queue(self, entries: list):
+        """Removes these entries from the loaded saved queue's own folder, so
+        the deletion survives loading another queue and coming back. Only the
+        queue's copies are touched, never anything under Recorded Tasks."""
+        files = {e.get("saved_file") for e in entries} - {None}
+        path, manifest = self._read_loaded_manifest()
+        if path is None or not files:
+            return
+        folder = path.parent
+        manifest["entries"] = [m for m in manifest["entries"] if m["task_file"] not in files]
+        self._write_manifest(path, manifest)
+        for name in files:
+            try:
+                (folder / name).unlink()
+            except OSError:
+                pass  # already gone; the manifest no longer lists it
+
+    def get_queue_builder_tasks(self):
+        """The same recorded tasks the Play section lists, for the
+        "Create empty queue" popup."""
+        return _discover_recorded_tasks()
+
+    def create_queue(self, queue_name_str: str, task_paths=None,
+                     priority: str = _DEFAULT_PRIORITY, overwrite: bool = False):
+        """Saves a new queue built in the popup (it may have no tasks). An
+        existing name is only replaced when overwrite is True; otherwise
+        {"exists": True} is returned so the UI can ask first."""
+        def fail(message, **extra):
+            return {"ok": False, "error": message, **extra}
+
+        if self._any_play_active():
+            return fail("Can't create a queue while a task is playing.")
+        queue_name = (queue_name_str or "").strip()
+        if not queue_name:
+            return fail("Enter a name for this queue.")
+        if priority not in _PRIORITY_LEVELS:
+            return fail("Select a queue priority.")
+
+        folder_name = _sanitize_folder_name(queue_name)
+        target_dir = ensure_saved_queues_dir() / folder_name
+        if target_dir.exists() and not overwrite:
+            return fail(f"A saved queue named '{folder_name}' already exists.", exists=True)
+
+        # Only tasks the Play section lists; load them all BEFORE touching
+        # the existing folder, so a bad task can't destroy a queue.
+        known = {t["path"] for t in _discover_recorded_tasks()}
+        entries = []
+        try:
+            for path_str in task_paths or []:
+                if path_str not in known:
+                    return fail("One of the selected tasks no longer exists. Reopen this window.")
+                entries.append({
+                    "task": Task.load(Path(path_str)), "path": Path(path_str),
+                    "repeat_count": 1, "start_fields": None, "stop_fields": None,
+                    "start_date": None, "stop_date": None,
+                    "completed": False, "skipped": False,
+                })
+            self._write_saved_queue(target_dir, queue_name, priority, entries)
+        except Exception as e:
+            return fail(f"Could not save queue: {e}")
+
+        self._log.log_instant(folder_name, "Create Queue", f"{len(entries)} task(s).", "queue")
+        self._saved_queues_cache = _discover_saved_queues()
+        # Show it right away unless that would replace another queue's contents.
+        loaded = False
+        if not self._task_queue or self._current_queue_path == target_dir:
+            loaded = bool(self._load_saved_queue(target_dir).get("ok"))
+        if not loaded:
+            self._push_queue_state()
+            self._push_log_state()
+        self._push_schedule_state()
+        return {"ok": True, "loaded": loaded, "name": queue_name}
 
     def get_current_queue_length(self) -> int:
         """Lets the frontend decide whether to ask for confirmation
@@ -9554,6 +9975,7 @@ class Api:
                 loaded_entries.append({
                     "task": task,
                     "path": folder / item["task_file"],
+                    "saved_file": item["task_file"],
                     "repeat_count": item["repeat_count"],
                     "start_fields": tuple(start_fields) if start_fields else None,
                     "stop_fields": tuple(stop_fields) if stop_fields else None,
@@ -9574,6 +9996,9 @@ class Api:
         self._task_queue = loaded_entries
         self._current_queue_name = manifest.get("name") or folder.name
         self._current_queue_path = folder
+        self._current_queue_priority = (manifest.get("priority")
+                                        if manifest.get("priority") in _PRIORITY_LEVELS
+                                        else _DEFAULT_PRIORITY)
         self._queue_load_toast = f"Loaded: {self._current_queue_name}"
         # Loading a different saved queue replaces the in-memory queue
         # outright (see this method's own docstring above) -- so
@@ -9831,6 +10256,13 @@ class Api:
                 })
 
         count = len(self._schedule_selected_task_paths) + len(self._schedule_selected_queue_paths)
+        for kind, paths, names in (("Task", self._schedule_selected_task_paths, by_path),
+                                   ("Queue", self._schedule_selected_queue_paths, by_qpath)):
+            for path_str in sorted(paths):
+                fallback = Path(path_str).parent.name if kind == "Task" else Path(path_str).name
+                self._log.log_instant(
+                    names.get(path_str, fallback), "Schedule",
+                    f"{kind} scheduled for {start_at.strftime('%Y-%m-%d %H:%M:%S')}.", "schedule")
         self._schedule_selected_task_paths = set()
         self._schedule_selected_queue_paths = set()
         self._schedule_toast = f"Scheduled {count} item(s) for {_format_12h(*parsed['start_fields'])}."
@@ -10040,10 +10472,16 @@ class Api:
             still_running = [t for t in token_set
                               if any(i["token"] == t and i["status"] == "running"
                                      for i in self._scheduled_items)]
+            cancelled_names = [
+                item["name"] for item in self._scheduled_items
+                if item["token"] in token_set and item["status"] != "running"]
             self._scheduled_items = [
                 item for item in self._scheduled_items
                 if not (item["token"] in token_set and item["status"] != "running")
             ]
+            for name in cancelled_names:
+                self._log.log_instant(name, "Cancel Scheduled Item", "Removed from the schedule.",
+                                      "schedule", status="cancelled")
             cancelled = before - len(self._scheduled_items)
         if still_running:
             self._schedule_cancel_error = (
@@ -10079,6 +10517,7 @@ class Api:
                 if item["token"] in token_set and item["status"] not in ("running", "paused"):
                     item["status"] = "paused"
                     paused += 1
+                    self._log.log_instant(item["name"], "Pause Scheduled Item", "", "schedule")
             if paused:
                 _schedule_persistence.save_scheduled_items(self._scheduled_items)
         if paused:
@@ -10114,6 +10553,7 @@ class Api:
                 if item["token"] not in token_set or item["status"] != "paused":
                     continue
                 resumed += 1
+                self._log.log_instant(item["name"], "Resume Scheduled Item", "", "schedule")
                 window_end = item.get("stop_at") or item["start_at"]
                 if window_end > now:
                     item["status"] = "waiting"
@@ -11756,6 +12196,7 @@ class Api:
 
         if self._expose_server.is_remote_call():
             self._manage_tasks_toast = f"Task '{task_name}' exported."
+            self._log.log_instant(task_name, "Export Task", filename, "manage")
             self._push_manage_state()
             self._clear_toast_soon("_manage_tasks_toast")
             return {"ok": True, "remoteDownload": True, "filename": filename,
@@ -11778,6 +12219,7 @@ class Api:
             return {"ok": False}
 
         self._manage_tasks_toast = f"Task '{task_name}' exported to {save_path.name}."
+        self._log.log_instant(task_name, "Export Task", save_path.name, "manage")
         self._push_manage_state()
         self._clear_toast_soon("_manage_tasks_toast")
         return {"ok": True}
@@ -11870,6 +12312,7 @@ class Api:
 
         if self._expose_server.is_remote_call():
             self._manage_tasks_toast = toast
+            self._log.log_instant(", ".join(exported_names), "Export Task(s)", toast, "manage")
             self._push_manage_state()
             self._clear_toast_soon("_manage_tasks_toast")
             return {"ok": True, "remoteDownload": True, "filename": filename,
@@ -11892,6 +12335,7 @@ class Api:
             return {"ok": False}
 
         self._manage_tasks_toast = f"{toast} Saved to {save_path.name}."
+        self._log.log_instant(", ".join(exported_names), "Export Task(s)", toast, "manage")
         self._push_manage_state()
         self._clear_toast_soon("_manage_tasks_toast")
         return {"ok": True}
@@ -13693,6 +14137,9 @@ def launch(start_mode: str = "record", headless: bool = False):
                 x = round(x / scale)
             if y is not None:
                 y = round(y / scale)
+    # pywebview cancels every download unless this is on, which made the
+    # video player's own "Download" menu item do nothing.
+    webview.settings["ALLOW_DOWNLOADS"] = True
     window = webview.create_window(
         "memory_asst",
         url=str(_ASSETS_DIR / "index.html"),

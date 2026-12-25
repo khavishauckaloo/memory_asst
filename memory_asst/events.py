@@ -206,6 +206,12 @@ class DragEvent:
     start_context: Optional[ElementContext] = None
     end_context: Optional[ElementContext] = None
     description: Optional[str] = None
+    # Wheel/trackpad ticks that happened WHILE the button was held (e.g.
+    # scrolling a sheet while dragging a fill handle), each as
+    # [t, x, y, dx, dy] on the same clock as `path`. Replayed inside the
+    # held drag at their recorded moments. Empty/absent for older
+    # recordings and for drags with no scrolling.
+    scrolls: List[List[float]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

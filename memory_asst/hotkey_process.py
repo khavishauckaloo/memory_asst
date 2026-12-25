@@ -85,7 +85,13 @@ def _run_tap_counted_listener(action_queue, skip_key: str, prev_key: str,
         # DEFAULT_PREV_QUEUE and final_key_char). Without this, taps
         # never matched anything -- confirmed directly against a real
         # X11 listener, not just reasoned about.
-        char = getattr(key, "char", None)
+        # canonical(): the same normalisation pynput's GlobalHotKeys uses.
+        # On Windows, with Ctrl+Alt held, the raw key has NO character (that
+        # combination is AltGr), so taps of K/J were never counted;
+        # canonical() recovers the plain letter from the key's scan code.
+        canonical = getattr(listener, "canonical", None)
+        normal = canonical(key) if canonical is not None else key
+        char = getattr(normal, "char", None) or getattr(key, "char", None)
         result = state.handle_press(char=char.lower() if char else None)
         if result is not None:
             try:
@@ -178,4 +184,3 @@ def run_hotkey_process(action_queue, hotkey_map: dict, tap_counted_config: dict 
         # at all for that print to even reach).
         log_lifecycle_event(f"run_hotkey_process: GlobalHotKeys listener FAILED: {e!r}")
         print(f"hotkey_process: listener failed: {e}", file=sys.stderr)
-

@@ -56,26 +56,23 @@ def ensure_play_recordings_dir() -> Path:
     return PLAY_RECORDINGS_DIR
 
 
-# Key into ui_settings.py's generic per-user store (see that module's
-# own docstring) for a user-chosen override of where screen recordings
-# get saved -- the Screen Recording section's own "choose a different
-# save location" picker (see webui_app.py's choose_screen_recording_
-# save_dir). Absent/None means "use the default", i.e. PLAY_RECORDINGS_
-# DIR above, unchanged from before this setting existed.
+# Key into ui_settings.py's generic per-user store for the folder the
+# Screen Recording section's Export button copies recordings into (see
+# webui_app.py's choose_screen_recording_save_dir). Absent/None means
+# PLAY_RECORDINGS_DIR.
 _SCREEN_RECORDING_SAVE_DIR_KEY = "screen_recording_save_dir"
 
 
 def effective_play_recordings_dir() -> Path:
-    """PLAY_RECORDINGS_DIR, or the user's own chosen override if one is
-    set (see set_play_recordings_dir_override) -- this is what actually
-    gets used at recording time (player.py's _start_play_recording) and
-    for listing existing recordings (webui_app.py's
-    _discover_screen_recordings), so a saved override takes effect
-    immediately, no restart needed. A lazy import of ui_settings (not
-    a module-level one) -- ui_settings has no need to know about
-    paths.py, but importing it up top here would still work today;
-    kept lazy purely so this small, otherwise dependency-free module
-    doesn't gain an unconditional import for a single narrow use."""
+    """Where new recordings are saved and listed from. Always
+    PLAY_RECORDINGS_DIR: a folder chosen in the Screen Recording section
+    only affects Export (see export_recordings_dir)."""
+    return PLAY_RECORDINGS_DIR
+
+
+def export_recordings_dir() -> Path:
+    """The folder Export copies recordings into: the one the user chose,
+    else PLAY_RECORDINGS_DIR."""
     from . import ui_settings
     override = ui_settings.get(_SCREEN_RECORDING_SAVE_DIR_KEY)
     if override:

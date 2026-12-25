@@ -1080,7 +1080,7 @@ window.cancelRecord = cancelRecord;
 // exact same component; only what gets called on click differs.
 
 const pickerSortState = {};   // pickerId -> {key: "name"|"date", dir: "asc"|"desc"}
-const pickerSearchState = {}; // pickerId -> current search query (lowercased)
+const pickerSearchState = {}; // pickerId -> current search query, exactly as typed
 const pickerRegistry = {};    // pickerId -> {emptyId, list, selectedPath, onSelect} (for re-sorting/re-filtering in place)
 
 function getPickerSortState(pickerId) {
@@ -1114,8 +1114,11 @@ function setPickerSearchQuery(pickerId, query) {
 }
 
 function filterPickerList(list, query) {
-  if (!query) return list;
-  return list.filter((t) => (t.name || "").toLowerCase().includes(query));
+  // Case is ignored here, not in the stored text: the stored text is written
+  // back into the search box, so lowercasing it there erased typed capitals.
+  const needle = (query || "").trim().toLowerCase();
+  if (!needle) return list;
+  return list.filter((t) => (t.name || "").toLowerCase().includes(needle));
 }
 
 function sortPickerList(list, sortState) {
@@ -1184,7 +1187,7 @@ document.addEventListener("input", (e) => {
   const input = e.target.closest(".picker-search-input");
   if (!input) return;
   const pickerId = input.dataset.picker;
-  setPickerSearchQuery(pickerId, input.value.trim().toLowerCase());
+  setPickerSearchQuery(pickerId, input.value);
   reRenderPickerById(pickerId);
 });
 
@@ -1816,14 +1819,34 @@ function seekDescribeVideoTo(seconds) {
 let describeAllEntries = [];       // full, unfiltered actionsStructured from the last push
 let describeFilterEnabled = null;  // Set of enabled eventType values, or null = "no filter, show everything"
 
+// The actions currently ticked in FILTER -- what is shown, and what COPY copies.
+function visibleDescribeEntries() {
+  return describeFilterEnabled
+    ? describeAllEntries.filter((e) => describeFilterEnabled.has(e.eventType))
+    : describeAllEntries;
+}
+
+// Created on first use, just above the actions list.
+function showDescribeCopyError(message) {
+  let el = $("describe-copy-error");
+  if (!el) {
+    if (!message) return;
+    el = document.createElement("div");
+    el.id = "describe-copy-error";
+    el.className = "field-error";
+    const box = $("describe-actions-box");
+    box.parentNode.insertBefore(el, box);
+  }
+  setFieldError("describe-copy-error", message);
+}
+
 function renderDescribeActions(entries) {
   describeAllEntries = entries || [];
   const box = $("describe-actions-box");
   box.innerHTML = "";
+  showDescribeCopyError("");  // the list/filter changed, so any old message is stale
 
-  const visibleEntries = describeFilterEnabled
-    ? describeAllEntries.filter((e) => describeFilterEnabled.has(e.eventType))
-    : describeAllEntries;
+  const visibleEntries = visibleDescribeEntries();
 
   const nothingVisible = describeAllEntries.length > 0 && visibleEntries.length === 0;
   $("describe-filter-empty").classList.toggle("hidden", !nothingVisible);
@@ -2067,7 +2090,22 @@ function copyTextToClipboard(text, btnId) {
 }
 
 function copyDescribeActionsText() {
-  const text = $("describe-actions-box").dataset.plainText || "";
+  const visible = visibleDescribeEntries();
+  if (describeFilterEnabled && describeFilterEnabled.size === 0) {
+    showDescribeCopyError("Nothing to copy: no actions are selected. Tick at least one in FILTER.");
+    return;
+  }
+  if (describeAllEntries.length > 0 && visible.length === 0) {
+    showDescribeCopyError("Nothing to copy: this task has no actions of the types ticked in FILTER.");
+    return;
+  }
+  showDescribeCopyError("");
+  // Unfiltered: the backend's full plain text, as before. Filtered: only the
+  // lines on screen, keeping the same numbering.
+  const text = visible.length === describeAllEntries.length
+    ? $("describe-actions-box").dataset.plainText || ""
+    : visible.map((e) => `${e.lineNumber}. ${e.text}`
+        + (e.lowConfidence ? "  (uncertain -- please review)" : "")).join("\n");
   copyTextToClipboard(text, "describe-copy-btn");
 }
 
@@ -2132,6 +2170,14 @@ function buildQueueCard(entry) {
   top.appendChild(name);
   top.appendChild(createPriorityTag(entry.priority));
 
+  const removeBtn = document.createElement("button");
+  removeBtn.type = "button";
+  removeBtn.className = "queue-card-delete";
+  removeBtn.textContent = "DELETE";
+  removeBtn.title = "Remove this task from the queue";
+  removeBtn.addEventListener("click", () => deleteSingleQueueTask(entry));
+  top.appendChild(removeBtn);
+
   const toggleBtn = document.createElement("button");
   toggleBtn.className = "queue-toggle-btn";
   toggleBtn.textContent = "\u25BC"; // down arrow
@@ -2153,7 +2199,20 @@ function buildQueueCard(entry) {
   return card;
 }
 
+let lastQueueState = null;
+let shownQueuePriorityKey = "";
+
 function renderQueueState(state) {
+  lastQueueState = state;
+  // Show a loaded queue's own priority -- only when the queue (or its saved
+  // priority) changes, so a choice being made in the dropdown isn't undone.
+  const priorityKey = state.loadedPath ? `${state.loadedPath}|${state.queuePriority}` : "";
+  if (priorityKey && priorityKey !== shownQueuePriorityKey) {
+    $("save-queue-priority").value = state.queuePriority;
+  }
+  shownQueuePriorityKey = priorityKey;
+  $("create-queue-btn").disabled = !state.loadQueueBtnEnabled;
+
   const listEl = $("queue-list");
   const hasEntries = state.entries.length > 0;
   $("queue-empty-state").classList.toggle("hidden", hasEntries);
@@ -2185,6 +2244,7 @@ function renderQueueState(state) {
   listEl.classList.toggle("selecting", queueSelecting);
   state.entries.forEach((entry) => {
     const card = buildQueueCard(entry);
+    card.querySelector(".queue-card-delete").disabled = !state.editEnabled;
     if (state.activePosition === entry.position) card.classList.add("active-now");
     listEl.appendChild(card);
   });
@@ -2286,13 +2346,146 @@ function handleDeleteTasksClick() {
     return;
   }
   if (_queueDeleteInFlight) return;  // a previous click's request hasn't resolved yet
-  _queueDeleteInFlight = true;
-  $("delete-tasks-btn").disabled = true;
-  pywebview.api.delete_queue_tasks(Array.from(queueSelectedPositions)).then(() => {
-    _queueDeleteInFlight = false;
-    $("delete-tasks-btn").disabled = false;
-    exitQueueSelectionMode();
+  const positions = Array.from(queueSelectedPositions);
+  confirmQueueDeletion(
+    `Remove ${positions.length} selected task(s) from this queue?`, positions,
+    exitQueueSelectionMode);
+}
+
+function deleteSingleQueueTask(entry) {
+  confirmQueueDeletion(
+    `Remove task ${entry.position}, "${entry.taskName}", from this queue?`, [entry.position]);
+}
+
+// Asks first; the recorded task itself is never deleted, only its place in
+// the queue (saved to disk at once for a saved queue).
+function confirmQueueDeletion(question, positions, afterDelete) {
+  const snapshot = () => JSON.stringify([lastQueueState.loadedPath,
+    lastQueueState.entries.map((e) => e.taskName)]);
+  const before = snapshot();
+  showConfirmDialog(`${question} The recorded task itself is not deleted.`,
+    { title: "Delete from queue", confirmLabel: "Delete" }).then((confirmed) => {
+    // Do nothing if the queue changed while the question was open.
+    if (!confirmed || _queueDeleteInFlight || snapshot() !== before) return;
+    _queueDeleteInFlight = true;
+    $("delete-tasks-btn").disabled = true;
+    pywebview.api.delete_queue_tasks(positions).then(() => {
+      _queueDeleteInFlight = false;
+      $("delete-tasks-btn").disabled = false;
+      queueSelectedPositions.clear();
+      if (afterDelete) afterDelete();
+    });
   });
+}
+
+// -- "Create empty queue" popup -----------------------------------------------
+
+let queueBuilderTasks = [];
+let queueBuilderSelected = [];      // task paths, in the order they were ticked
+let queueBuilderPriority = "low";   // remembered between openings
+let queueBuilderBusy = false;
+
+function setQueueBuilderError(message) {
+  setFieldError("queue-builder-error", message || "");
+}
+
+function renderQueueBuilderTasks() {
+  const list = $("queue-builder-tasks");
+  const needle = $("queue-builder-search").value.trim().toLowerCase();
+  list.innerHTML = "";
+  queueBuilderTasks
+    .filter((t) => (t.name || "").toLowerCase().includes(needle))
+    .forEach((task) => {
+      const label = document.createElement("label");
+      label.className = "checkbox-row queue-builder-task";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = queueBuilderSelected.includes(task.path);
+      box.addEventListener("change", () => {
+        queueBuilderSelected = queueBuilderSelected.filter((p) => p !== task.path);
+        if (box.checked) queueBuilderSelected.push(task.path);
+        updateQueueBuilderCount();
+      });
+      label.appendChild(box);
+      label.appendChild(document.createTextNode(task.name));
+      list.appendChild(label);
+    });
+  if (!list.children.length) {
+    list.textContent = queueBuilderTasks.length ? "No tasks match." : "No recorded tasks yet.";
+  }
+  updateQueueBuilderCount();
+}
+
+function updateQueueBuilderCount() {
+  $("queue-builder-count").textContent = `${queueBuilderSelected.length} task(s) selected`;
+}
+
+function openQueueBuilder() {
+  pywebview.api.get_queue_builder_tasks().then((tasks) => {
+    queueBuilderTasks = tasks || [];
+    queueBuilderSelected = [];
+    $("queue-builder-name").value = "";
+    $("queue-builder-search").value = "";
+    $("queue-builder-priority").value = queueBuilderPriority;
+    setQueueBuilderError("");
+    renderQueueBuilderTasks();
+    $("queue-builder-overlay").classList.add("showing");
+    $("queue-builder-name").focus();
+  });
+}
+
+function closeQueueBuilder() {
+  $("queue-builder-overlay").classList.remove("showing");
+}
+
+function saveNewQueue(overwrite) {
+  if (queueBuilderBusy) return;
+  const name = $("queue-builder-name").value.trim();
+  if (!name) {
+    setQueueBuilderError("Enter a name for this queue.");
+    return;
+  }
+  queueBuilderBusy = true;
+  setQueueBuilderError("");
+  pywebview.api.create_queue(name, queueBuilderSelected, queueBuilderPriority, overwrite === true)
+    .then((result) => {
+      queueBuilderBusy = false;
+      if (result && result.ok) {
+        closeQueueBuilder();
+        showFloatingToast(result.loaded
+          ? `Queue '${result.name}' created.`
+          : `Queue '${result.name}' created. Click it under Saved queues to load it.`);
+        return;
+      }
+      if (result && result.exists) {
+        showConfirmDialog(`${result.error} Overwrite it?`,
+          { title: "Overwrite queue?", confirmLabel: "Overwrite" }).then((yes) => {
+          if (yes) saveNewQueue(true);
+        });
+        return;
+      }
+      setQueueBuilderError((result && result.error) || "Could not save the queue.");
+    });
+}
+
+function setupQueueBuilder() {
+  $("create-queue-btn").addEventListener("click", openQueueBuilder);
+  $("queue-builder-cancel").addEventListener("click", closeQueueBuilder);
+  $("queue-builder-save").addEventListener("click", () => saveNewQueue(false));
+  $("queue-builder-search").addEventListener("input", renderQueueBuilderTasks);
+  $("queue-builder-priority").addEventListener("change", () => {
+    queueBuilderPriority = $("queue-builder-priority").value;
+  });
+  $("queue-builder-name").addEventListener("input", () => setQueueBuilderError(""));
+  $("queue-builder-name").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") saveNewQueue(false);
+  });
+  // Capture phase, so an open overwrite question takes Escape first.
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("confirm-overlay").classList.contains("showing")) {
+      closeQueueBuilder();
+    }
+  }, true);
 }
 
 function handleSelectAllChange() {
@@ -2339,12 +2532,10 @@ function prevQueue() {
 }
 window.prevQueue = prevQueue;
 
+// The "Save Queue" hotkey. The name/priority form it used to submit is hidden,
+// so it now does what SAVE under "Change task order" does.
 function saveQueue() {
-  const name = $("save-queue-name").value;
-  const priority = $("save-queue-priority").value;
-  pywebview.api.save_queue(name, priority).then((result) => {
-    if (result && result.ok) $("save-queue-name").value = "";
-  });
+  $("reorder-save-btn").click();
 }
 window.saveQueue = saveQueue;
 
@@ -5397,8 +5588,12 @@ function renderScreenRecordingPicker() {
         parts.push({ none: "no audio", internal: "internal audio", microphone: "microphone",
           both: "internal + mic audio" }[t.audioMode] || t.audioMode);
       }
-      parts.push(t.fixedDurationSeconds != null
-        ? `${t.fixedDurationSeconds}s fixed duration` : "stopped by actions");
+      if (t.source === "debug") {
+        parts.push(`debug recording of ${t.taskName}`);
+      } else {
+        parts.push(t.fixedDurationSeconds != null
+          ? `${t.fixedDurationSeconds}s fixed duration` : "stopped by actions");
+      }
       if (t.sizeBytes != null) parts.push(formatFileSize(t.sizeBytes));
       details.textContent = parts.join(" · ");
       item.appendChild(details);
@@ -5990,6 +6185,8 @@ function resetAllTypedFieldsForFreshSession() {
   // -- Logs --
   $("log-filter-section").value = "all";
   $("log-filter-status").value = "all";
+  logFilterSection = "all";
+  logFilterStatus = "all";
 
   // -- Account --
   $("change-password-current").value = "";
@@ -7514,6 +7711,7 @@ window.addEventListener("pywebviewready", () => {
 
   setupNav();
   setupConfirmDialog();
+  setupQueueBuilder();
   setupPromptDialog();
   setupAuthScreens();
   setupRecordRemoteNotice();

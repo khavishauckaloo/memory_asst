@@ -291,6 +291,11 @@
 
           <div class="field-block record-options-block">
             <label>Recording options</label>
+            <p class="muted-note" id="record-options-save-note">
+              Recordings are not saved if both "Record mouse events" and
+              "Record keyboard events" are unticked (unless the recording
+              contains Screen IR steps).
+            </p>
 
             <label class="checkbox-row">
               <input type="checkbox" id="record-opt-mouse-events" checked />
@@ -365,6 +370,10 @@
                    this success confirmation down with it before anyone
                    ever saw it if it lived inside that block instead. -->
               <div id="ffmpeg-download-toast" class="toast-success hidden"></div>
+              <p class="muted-note">
+                Don't have ffmpeg? Download it from
+                <a class="external-link" href="https://ffmpeg.org/download.html" target="_blank" rel="noopener noreferrer">https://ffmpeg.org/download.html</a>
+              </p>
 
               <div class="field-block">
                 <label>Audio</label>
@@ -384,6 +393,24 @@
                   <input type="radio" name="audio-mode" id="audio-mode-none" value="none" />
                   Record with no audio
                 </label>
+              </div>
+
+              <div id="sounddevice-install-toast" class="toast-success hidden"></div>
+              <div id="sounddevice-missing-notice" class="toast-info hidden" role="alert">
+                <strong>Sound device not available.</strong> Microphone audio
+                can't be recorded without it. Click the button and memory_asst
+                will install it for you.
+                <div style="margin-top: 10px;">
+                  <button type="button" id="sounddevice-install-btn" class="btn btn-primary">INSTALL SOUNDDEVICE</button>
+                </div>
+                <div id="sounddevice-install-error" class="field-error" style="margin-top: 10px;"></div>
+                <div style="margin-top: 10px;">
+                  Prefer to do it yourself? Run
+                  <code style="white-space: nowrap;">pip install sounddevice</code>
+                  or download it from
+                  <a class="external-link" href="https://pypi.org/project/sounddevice/" target="_blank" rel="noopener noreferrer">https://pypi.org/project/sounddevice/</a>,
+                  then restart memory_asst.
+                </div>
               </div>
 
               <div id="mic-device-block" class="field-block hidden">
@@ -429,16 +456,19 @@
                 </label>
                 <input type="number" id="screen-ir-confidence" class="narrow"
                        min="0.1" max="1" step="0.01" value="0.85" />
+                <div id="screen-ir-confidence-msg" class="toast-info hidden" role="alert" style="margin-top: 8px;"></div>
               </div>
               <div class="field-block">
                 <label for="screen-ir-timeout">Search timeout (ms)</label>
                 <input type="number" id="screen-ir-timeout" class="narrow"
                        min="100" step="100" value="5000" />
+                <div id="screen-ir-timeout-msg" class="toast-info hidden" role="alert" style="margin-top: 8px;"></div>
               </div>
               <div class="field-block">
                 <label for="screen-ir-poll">Poll interval (ms)</label>
                 <input type="number" id="screen-ir-poll" class="narrow"
                        min="20" step="20" value="200" />
+                <div id="screen-ir-poll-msg" class="toast-info hidden" role="alert" style="margin-top: 8px;"></div>
               </div>
               <p class="muted-note">
                 Applies to every step you match by appearance in this session. Lower the
@@ -447,6 +477,10 @@
               </p>
 
               <p class="sub-options-heading">Defaults for steps matched by text:</p>
+              <p class="muted-note">
+                Don't have Tesseract? Download it from
+                <a class="external-link" href="https://github.com/UB-Mannheim/tesseract/wiki" target="_blank" rel="noopener noreferrer">https://github.com/UB-Mannheim/tesseract/wiki</a>
+              </p>
               <div id="ocr-tesseract-warning" class="field-error hidden"></div>
               <div id="tesseract-download-block" class="ffmpeg-download-block hidden">
                 <button type="button" id="tesseract-download-btn" class="btn btn-primary">DOWNLOAD TESSERACT</button>
@@ -466,16 +500,19 @@
                 </label>
                 <input type="number" id="ocr-confidence" class="narrow"
                        min="0.1" max="1" step="0.01" value="0.75" />
+                <div id="ocr-confidence-msg" class="toast-info hidden" role="alert" style="margin-top: 8px;"></div>
               </div>
               <div class="field-block">
                 <label for="ocr-timeout">Search timeout (ms)</label>
                 <input type="number" id="ocr-timeout" class="narrow"
                        min="100" step="100" value="10000" />
+                <div id="ocr-timeout-msg" class="toast-info hidden" role="alert" style="margin-top: 8px;"></div>
               </div>
               <div class="field-block">
                 <label for="ocr-poll">Poll interval (ms)</label>
                 <input type="number" id="ocr-poll" class="narrow"
                        min="20" step="20" value="300" />
+                <div id="ocr-poll-msg" class="toast-info hidden" role="alert" style="margin-top: 8px;"></div>
               </div>
               <p class="muted-note">
                 Applies to every step you match by text in this session. This is a fuzzy
@@ -678,7 +715,9 @@
             </div>
             <div id="preview-select-error" class="field-error"></div>
 
-            <div class="btn-col save-to-queue-col">
+            <!-- Button hidden on request (queues are built with "Create empty
+                 queue" in the Queue section); the hotkey still works. -->
+            <div class="btn-col save-to-queue-col hidden">
               <button id="save-to-queue-btn" class="btn btn-primary">SAVE TO QUEUE</button>
               <span id="save-to-queue-hotkey" class="hint"></span>
             </div>
@@ -843,6 +882,7 @@
             <div id="queue-picker" class="task-picker"></div>
             <div id="queue-picker-empty" class="muted-note hidden">No saved queues yet.</div>
           </div>
+          <button type="button" id="create-queue-btn" class="btn btn-primary">CREATE EMPTY QUEUE</button>
           <div id="load-queue-error" class="field-error"></div>
           <div id="load-queue-toast" class="toast-success hidden"></div>
           <div id="queue-unload-toast" class="toast-info hidden"></div>
@@ -870,7 +910,8 @@
           <button id="reorder-save-btn" class="btn btn-ghost">SAVE</button>
           <div id="reorder-toast" class="toast-success hidden"></div>
 
-          <button id="delete-tasks-btn" class="btn btn-ghost queue-delete-btn">DELETE TASKS</button>
+          <!-- Hidden on request: each task card has its own DELETE button. -->
+          <button id="delete-tasks-btn" class="btn btn-ghost queue-delete-btn hidden">DELETE TASKS</button>
           <div id="delete-error" class="field-error"></div>
           <div id="delete-toast" class="toast-success hidden"></div>
 
@@ -879,7 +920,7 @@
           </div>
 
           <div id="queue-empty-state" class="muted-note">
-            No tasks in the queue yet -- use "SAVE TO QUEUE" in the Play section.
+            No tasks in the queue yet -- use "CREATE EMPTY QUEUE" or load a saved queue.
           </div>
           <div id="queue-list" class="queue-list"></div>
 
@@ -911,11 +952,13 @@
           </div>
           <div id="skip-prev-toast" class="toast-success hidden"></div>
 
-          <div class="field-block save-queue-block">
+          <!-- Name / priority / SAVE QUEUE hidden on request: queues are made
+               with "Create empty queue", and changes save automatically. -->
+          <div class="field-block save-queue-block hidden">
             <label for="save-queue-name">Queue name</label>
             <input type="text" id="save-queue-name" autocomplete="off" placeholder="e.g. Morning routine" />
           </div>
-          <div class="field-block save-queue-block">
+          <div class="field-block save-queue-block hidden">
             <label for="save-queue-priority">Queue priority
               <span class="hint-inline">(required -- set independently from any of its
                   own tasks' individual priorities; decides which task/queue gets the
@@ -927,7 +970,7 @@
               <option value="low" selected>Low</option>
             </select>
           </div>
-          <div class="btn-col save-queue-col">
+          <div class="btn-col save-queue-col hidden">
             <button id="save-queue-btn" class="btn btn-primary" disabled>SAVE QUEUE</button>
             <span id="save-queue-hotkey" class="hint"></span>
           </div>
@@ -1942,14 +1985,15 @@
         <div class="section-box">
 
           <div class="muted-note">
-            Every recording captured by a Start/Stop Screen Recording step
+            Videos from "Screen record for debugging", and every recording
+            captured by a Start/Stop Screen Recording step
             during playback (see Edit Task's "Insert a special action" &gt;
             Start Screen Recording) shows up here. Click one to preview it
             below, or use the buttons on the right to rename or delete it.
           </div>
 
           <div class="field-block">
-            <label>Save location</label>
+            <label>Export folder</label>
             <div class="picker-header-spaced">
               <span id="screen-recording-save-dir-text" class="hint"></span>
             </div>
@@ -1988,7 +2032,7 @@
 
           <div id="screen-recording-picker" class="task-picker manage-picker"></div>
           <div id="screen-recording-picker-empty" class="muted-note hidden">
-            No screen recordings yet -- insert a Start Screen Recording step in Edit Task, then play the task.
+            No screen recordings yet -- tick "Screen record for debugging" when recording, or insert a Start Screen Recording step in Edit Task and play the task.
           </div>
           <div id="screen-recording-no-matches" class="muted-note hidden">No recordings match your search.</div>
 
@@ -2742,6 +2786,39 @@
       </section>
 
     </main>
+  </div>
+
+  <!-- ===================== CREATE QUEUE POPUP ===================== -->
+  <!-- Before the confirm dialog in the page, so that one stacks on top. -->
+  <div id="queue-builder-overlay" class="confirm-overlay">
+    <div class="confirm-dialog queue-builder-dialog" role="dialog" aria-modal="true"
+         aria-labelledby="queue-builder-title">
+      <div id="queue-builder-title" class="confirm-dialog-title">Create empty queue</div>
+      <div class="field-block">
+        <label for="queue-builder-name">Queue name</label>
+        <input type="text" id="queue-builder-name" autocomplete="off" placeholder="e.g. Morning routine" />
+      </div>
+      <div class="field-block">
+        <label for="queue-builder-priority">Queue priority</label>
+        <select id="queue-builder-priority">
+          <option value="extreme">Extreme</option>
+          <option value="high">High</option>
+          <option value="medium">Medium</option>
+          <option value="low" selected>Low</option>
+        </select>
+      </div>
+      <div class="field-block">
+        <label for="queue-builder-search">Tasks to add (run in the order you tick them)</label>
+        <input type="text" id="queue-builder-search" autocomplete="off" placeholder="Search recorded tasks by name..." />
+        <div id="queue-builder-tasks" class="queue-builder-tasks"></div>
+        <div id="queue-builder-count" class="muted-note"></div>
+      </div>
+      <div id="queue-builder-error" class="field-error"></div>
+      <div class="confirm-dialog-actions">
+        <button type="button" id="queue-builder-cancel" class="btn btn-neutral">Cancel</button>
+        <button type="button" id="queue-builder-save" class="btn btn-primary">SAVE QUEUE</button>
+      </div>
+    </div>
   </div>
 
   <!-- ===================== CUSTOM CONFIRM DIALOG ===================== -->

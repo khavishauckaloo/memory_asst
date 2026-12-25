@@ -946,11 +946,23 @@ class Recorder:
         self._start_time = time.monotonic()
         self._recording = True
 
-        self._mouse_listener = mouse.Listener(
-            on_click=_safe_callback(self._on_click),
-            on_move=_safe_callback(self._on_move),
-            on_scroll=_safe_callback(self._on_scroll),
-        )
+        self._raw_wheel = None
+        try:
+            # event_filter (public pynput option) sees the raw wheel delta
+            # BEFORE pynput floors it to whole notches, so trackpad/hi-res
+            # scrolling is recorded at its true size.
+            self._mouse_listener = mouse.Listener(
+                on_click=_safe_callback(self._on_click),
+                on_move=_safe_callback(self._on_move),
+                on_scroll=_safe_callback(self._on_scroll),
+                event_filter=self._wheel_event_filter,
+            )
+        except TypeError:
+            self._mouse_listener = mouse.Listener(
+                on_click=_safe_callback(self._on_click),
+                on_move=_safe_callback(self._on_move),
+                on_scroll=_safe_callback(self._on_scroll),
+            )
         self._keyboard_listener = keyboard.Listener(
             on_press=_safe_callback(self._on_key_press),
             on_release=_safe_callback(self._on_key_release),
@@ -1193,6 +1205,8 @@ class Recorder:
             # event append) happens on release, in the `else` branch below.
             self._pending_press[button] = (self._now(), x, y, ctx)
             self._drag_paths[button] = [[self._now(), float(x), float(y)]]
+            if len(self._pending_press) == 1:
+                self._held_scroll_events = []
 
             # Tap-then-hold-drag coalescing (see _pending_coalesce_click's
             # own comment in __init__) -- if the most recent action on
@@ -1257,12 +1271,25 @@ class Recorder:
 
         coalesce_source = self._coalesce_source.pop(button, None)
 
+        drag_scrolls = []
         if max_deviation >= _DRAG_MIN_DISTANCE:
+            held = self.__dict__.get("_held_scroll_events") or []
+            if held:
+                held_ids = {id(e) for e in held}
+                drag_scrolls = [[e.t, float(e.x), float(e.y), e.dx, e.dy]
+                                for e in self._events if id(e) in held_ids]
+                self._events = [e for e in self._events if id(e) not in held_ids]
+                self._held_scroll_events = []
             # Make sure the recorded path actually ends at the release
             # point (the last _on_move sample can land slightly before
             # the button-up coordinates pynput reports).
-            if not path or path[-1][1] != x or path[-1][2] != y:
-                path.append([self._now(), float(x), float(y)])
+            # Also appended when the pointer was held still before release
+            # (e.g. waiting at a window edge for auto-scroll): without this
+            # sample the hold time is lost and replay releases too early.
+            release_now = self._now()
+            if (not path or path[-1][1] != x or path[-1][2] != y
+                    or release_now - path[-1][0] >= 0.2):
+                path.append([release_now, float(x), float(y)])
 
             if coalesce_source is not None:
                 # A plain click immediately preceded this drag at
@@ -1301,12 +1328,14 @@ class Recorder:
                     t=orig_press_t, start_x=int(orig_press_x), start_y=int(orig_press_y),
                     end_x=int(x), end_y=int(y), button=btn_name,
                     path=path, start_context=orig_press_ctx, end_context=end_ctx,
+                    scrolls=drag_scrolls,
                 ))
             else:
                 self._events.append(DragEvent(
                     t=press_t, start_x=int(press_x), start_y=int(press_y),
                     end_x=int(x), end_y=int(y), button=btn_name,
                     path=path, start_context=press_ctx, end_context=end_ctx,
+                    scrolls=drag_scrolls,
                 ))
         else:
             self._events.append(ClickEvent(
@@ -1328,6 +1357,19 @@ class Recorder:
             self._pending_coalesce_click[button] = (
                 press_t, press_x, press_y, press_ctx,
                 self._now(), float(x), float(y))
+
+    def _wheel_event_filter(self, msg, data):
+        """pynput event_filter: remember the exact (un-floored) wheel delta
+        of the message that is about to be delivered to _on_scroll. Never
+        suppresses an event and never raises."""
+        try:
+            if msg in (0x020A, 0x020E):  # WM_MOUSEWHEEL / WM_MOUSEHWHEEL
+                import ctypes
+                raw = ctypes.c_short((data.mouseData >> 16) & 0xFFFF).value
+                self._raw_wheel = (msg, raw / 120.0)
+        except Exception:
+            self._raw_wheel = None
+        return True
 
     def _on_scroll(self, x, y, dx, dy):
         """pynput.mouse.Listener's own on_scroll callback -- fired once
@@ -1353,13 +1395,29 @@ class Recorder:
             # app's own UI (e.g. a long settings panel) during a live
             # recording must not itself become a recorded step.
             return
+        raw = getattr(self, "_raw_wheel", None)
+        self._raw_wheel = None
+        if raw is not None:
+            # Use the exact delta when it agrees in direction with what
+            # pynput reported (or pynput floored it to 0); else keep pynput's.
+            msg, exact = raw
+            if msg == 0x020A and dx == 0 and (dy == 0 or (dy > 0) == (exact > 0)):
+                dy = exact
+            elif msg == 0x020E and dy == 0 and (dx == 0 or (dx > 0) == (exact > 0)):
+                dx = exact
         self._flush_pending_text()
         self._flush_pending_move()
         ctx = self._lookup_context(x, y)
-        self._events.append(ScrollEvent(
+        scroll_evt = ScrollEvent(
             t=self._now(), x=int(x), y=int(y),
             dx=float(dx), dy=float(dy), context=ctx,
-        ))
+        )
+        self._events.append(scroll_evt)
+        if self._pending_press:
+            # A button is held: if this turns into a drag, these ticks are
+            # moved into the DragEvent on release (see _on_click).
+            held = self.__dict__.setdefault("_held_scroll_events", [])
+            held.append(scroll_evt)
 
     def _on_move(self, x, y):
         if self._paused:

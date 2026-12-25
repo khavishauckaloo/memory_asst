@@ -1891,3 +1891,92 @@ def test_strip_all_configured_hotkeys_logs_a_resolution_failure_instead_of_hidin
 
     assert r._events == [KeyEvent(t=0.0, key="x", pressed=True)]  # untouched, nothing resolved
     assert any("boom" in msg for msg in logged)
+
+
+# -- scroll: exact (un-floored) wheel delta capture --------------------------
+
+class _RawData:
+    def __init__(self, delta):
+        self.mouseData = (delta & 0xFFFF) << 16
+
+
+def test_wheel_filter_recovers_small_trackpad_deltas_pynput_floors_away():
+    r = make_bare_recorder()
+    set_ticking_clock(r)
+    # pynput floors +12/120 -> 0 and -12/120 -> -1; the filter keeps the truth.
+    assert r._wheel_event_filter(0x020A, _RawData(12)) is True
+    r._on_scroll(5, 5, 0, 0)
+    assert r._events[0].dy == 12 / 120.0
+    r._wheel_event_filter(0x020A, _RawData(-12))
+    r._on_scroll(5, 5, 0, -1)
+    assert r._events[1].dy == -12 / 120.0
+
+
+def test_wheel_filter_leaves_normal_notches_unchanged():
+    r = make_bare_recorder()
+    set_ticking_clock(r)
+    r._wheel_event_filter(0x020A, _RawData(-120))
+    r._on_scroll(5, 5, 0, -1)
+    assert r._events[0].dy == -1.0
+
+
+def test_wheel_filter_ignores_non_wheel_messages_and_never_raises():
+    r = make_bare_recorder()
+    assert r._wheel_event_filter(0x0200, _RawData(5)) is True
+    assert r._wheel_event_filter(0x020A, object()) is True
+    set_ticking_clock(r)
+    r._on_scroll(1, 2, 0.0, -1.0)
+    assert r._events[0].dy == -1.0
+
+
+# -- scroll while a button is held (drag) stays inside the drag --------------
+
+def test_scroll_during_drag_is_stored_inside_the_drag_event():
+    r = make_bare_recorder()
+    set_ticking_clock(r)
+    r._on_click(10, 10, "Button.left", True)
+    r._on_move(10, 60)
+    r._on_scroll(10, 60, 0, -1.0)
+    r._on_scroll(10, 60, 0, -1.0)
+    r._on_move(10, 120)
+    r._on_click(10, 120, "Button.left", False)
+
+    assert [e.type for e in r._events] == ["drag"]
+    drag = r._events[0]
+    assert [(s[3], s[4]) for s in drag.scrolls] == [(0.0, -1.0), (0.0, -1.0)]
+    assert drag.scrolls[0][0] <= drag.scrolls[1][0] <= drag.path[-1][0]
+
+
+def test_scroll_during_a_plain_click_stays_a_normal_scroll_event():
+    r = make_bare_recorder()
+    set_ticking_clock(r)
+    r._on_click(10, 10, "Button.left", True)
+    r._on_scroll(10, 10, 0, -1.0)
+    r._on_click(10, 10, "Button.left", False)
+
+    assert sorted(e.type for e in r._events) == ["click", "click", "scroll"]
+
+
+def test_scroll_outside_a_drag_is_unchanged_and_not_leaked_into_next_drag():
+    r = make_bare_recorder()
+    set_ticking_clock(r)
+    r._on_scroll(5, 5, 0, -1.0)
+    r._on_click(10, 10, "Button.left", True)
+    r._on_move(10, 80)
+    r._on_click(10, 80, "Button.left", False)
+
+    assert [e.type for e in r._events] == ["scroll", "drag"]
+    assert r._events[1].scrolls == []
+
+
+def test_hold_still_before_releasing_a_drag_is_recorded():
+    r = make_bare_recorder()
+    set_ticking_clock(r)
+    r._on_click(10, 10, "Button.left", True)
+    r._on_move(10, 500)
+    set_ticking_clock(r, step=2.0)
+    r._now(); r._now()
+    r._on_click(10, 500, "Button.left", False)
+
+    path = r._events[-1].path
+    assert path[-1][1:] == [10.0, 500.0] and path[-1][0] - path[-2][0] >= 0.2

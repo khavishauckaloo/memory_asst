@@ -91,7 +91,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 SETTINGS_PATH = Path.home() / ".memory_asst" / "expose_api.json"
 DEFAULT_PORT = 8765
@@ -629,6 +629,15 @@ def stream_file_with_range_support(handler: BaseHTTPRequestHandler, file_path: P
         handler.send_header("Content-Type", content_type)
         handler.send_header("Content-Length", str(end - start + 1))
         handler.send_header("Accept-Ranges", "bytes")
+        if content_type.startswith("video/"):
+            # The name a "Download" of this video is saved under --
+            # without it the file is named after the URL. A task's own
+            # recording.mp4 takes its task folder's name. "inline" keeps
+            # it playing in the page as before.
+            name = (f"{file_path.parent.name}{file_path.suffix}"
+                    if file_path.name == "recording.mp4" else file_path.name)
+            handler.send_header("Content-Disposition",
+                                f"inline; filename*=UTF-8''{quote(name)}")
         if is_partial:
             handler.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
         handler.end_headers()

@@ -10322,3 +10322,66 @@ def test_open_doc_window_no_section_passes_none(monkeypatch):
 
     api.open_doc_window()
     assert calls == [None]
+
+
+def test_deleting_from_a_saved_queue_persists_and_keeps_recorded_tasks(tmp_path, monkeypatch):
+    from memory_asst import webui_app
+    from memory_asst.task import Task
+    recorded = tmp_path / "Recorded Tasks"
+    saved = tmp_path / "Saved Queues"
+    saved.mkdir()
+    monkeypatch.setattr(webui_app, "RECORDINGS_DIR", recorded)
+    monkeypatch.setattr(webui_app, "SAVED_QUEUES_DIR", saved)
+    monkeypatch.setattr(webui_app, "ensure_saved_queues_dir", lambda: saved)
+    paths = []
+    for name in ("one", "two"):
+        (recorded / name).mkdir(parents=True)
+        Task(name=name, events=[]).save(recorded / name / "task.json")
+        paths.append(str(recorded / name / "task.json"))
+
+    api = Api()
+    assert api.create_queue("", paths, "high")["ok"] is False
+    assert api.create_queue("Q", paths, "high")["ok"] is True
+    assert api.create_queue("Q", [], "low")["exists"] is True
+    assert api.delete_queue_tasks([1])["ok"] is True
+    api.unload_saved_queue()
+    api.select_saved_queue_by_path(str(saved / "Q"))
+
+    assert [e["task"].name for e in api._task_queue] == ["two"]
+    assert api._queue_state_dict()["queuePriority"] == "high"
+    assert (recorded / "one" / "task.json").exists()
+    assert api.create_queue("Empty", [], "low")["ok"] is True
+
+
+def test_swapped_order_and_added_task_persist_in_a_saved_queue(tmp_path, monkeypatch):
+    from memory_asst import webui_app
+    from memory_asst.task import Task
+    recorded = tmp_path / "Recorded Tasks"
+    saved = tmp_path / "Saved Queues"
+    saved.mkdir()
+    monkeypatch.setattr(webui_app, "RECORDINGS_DIR", recorded)
+    monkeypatch.setattr(webui_app, "SAVED_QUEUES_DIR", saved)
+    monkeypatch.setattr(webui_app, "ensure_saved_queues_dir", lambda: saved)
+    paths = []
+    for name in ("one", "two", "three"):
+        (recorded / name).mkdir(parents=True)
+        Task(name=name, events=[]).save(recorded / name / "task.json")
+        paths.append(str(recorded / name / "task.json"))
+
+    api = Api()
+    api.create_queue("A", paths, "high")
+    api.create_queue("B", [], "low")
+    assert api.swap_queue_tasks("1", "3")["ok"] is True
+
+    def reload():
+        api.select_saved_queue_by_path(str(saved / "B"))
+        api.select_saved_queue_by_path(str(saved / "A"))
+        return [e["task"].name for e in api._task_queue]
+
+    assert reload() == ["three", "two", "one"]
+
+    api._play_loaded_task = Task(name="two", events=[])
+    api._play_loaded_task_path = Path(paths[1])
+    assert api.save_current_to_queue("2")["ok"] is True
+    assert reload() == ["three", "two", "one", "two"]
+    assert api._task_queue[-1]["repeat_count"] == 2

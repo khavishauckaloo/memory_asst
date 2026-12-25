@@ -247,6 +247,11 @@ class _SoundDeviceAudioRecorder:
         self._stream = None
         self._wav_file: Optional[wave.Wave_write] = None
         self._error: Optional[str] = None
+        # Set by ScreenRecorder.pause()/resume(): while True, incoming
+        # audio is simply discarded instead of written, so the paused
+        # stretch is cut out of the WAV (matching the video, which is
+        # also cut -- see ScreenRecorder.pause()).
+        self.paused = False
 
     def start(self):
         sd = _sd()
@@ -259,6 +264,8 @@ class _SoundDeviceAudioRecorder:
             # status carries overflow/underflow flags, not fatal --
             # dropped samples are an acceptable cost for "keep
             # recording", not a reason to abort a debug recording.
+            if self.paused:
+                return
             try:
                 self._wav_file.writeframes(indata.tobytes())
             except Exception as e:
@@ -303,6 +310,10 @@ class _WasapiLoopbackAudioRecorder:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._error: Optional[str] = None
+        # See _SoundDeviceAudioRecorder.paused. Here the stream keeps
+        # being read (so its buffer doesn't back up), the data is just
+        # thrown away instead of written while this is True.
+        self.paused = False
 
     def start(self):
         import pyaudiowpatch as pyaudio  # noqa: PLC0415
@@ -327,6 +338,8 @@ class _WasapiLoopbackAudioRecorder:
         while not self._stop_event.is_set():
             try:
                 data = self._stream.read(1024, exception_on_overflow=False)
+                if self.paused:
+                    continue
                 self._wav_file.writeframes(data)
             except Exception as e:
                 self._error = str(e)
@@ -515,6 +528,16 @@ class ScreenRecorder:
         # app launches -- is exactly what
         # scan_and_repair_orphaned_recordings() below looks for.
         self._marker_path: Optional[Path] = None
+        # -- Pause/Resume support (see pause()/resume() below) --------
+        # ffmpeg can't be told to "skip" a stretch of an already-running
+        # capture, so Pause finalizes the current video file and Resume
+        # starts a brand-new one; stop() then joins them back into the
+        # single video_tmp_path the rest of this class already expects.
+        # A recording that is never paused has exactly one entry here
+        # (video_tmp_path itself) and behaves exactly as before.
+        self._segments: List[Path] = []
+        self._paused = False
+        self._lock = threading.RLock()
 
     def _internal_audio_path(self) -> Path:
         return self.audio_tmp_path.with_name(
@@ -540,6 +563,7 @@ class ScreenRecorder:
             )
         except Exception as e:
             return False, f"Could not start ffmpeg: {e}"
+        self._segments = [self.video_tmp_path]
 
         # Written the instant ffmpeg is actually running and writing
         # video_tmp_path -- deliberately BEFORE the audio-capture
@@ -566,6 +590,11 @@ class ScreenRecorder:
             # in-progress is exactly as good as one that was never
             # tracked at all (today's pre-fix behavior), never worse.
             self._marker_path = None
+
+        # Don't call start() "done" (and don't start audio) until ffmpeg is
+        # really capturing -- keeps video and audio aligned with each other
+        # and means a quick Stop can never reach a half-started ffmpeg.
+        self._wait_until_capturing(self._ffmpeg_proc, self.video_tmp_path)
 
         warning = None
         try:
@@ -618,7 +647,178 @@ class ScreenRecorder:
         recorder.start()
         self._audio_recorders.append((recorder, wav_path))
 
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    @staticmethod
+    def _wait_until_capturing(proc: "subprocess.Popen", path: Path, timeout: float = 10.0) -> bool:
+        """Blocks until ffmpeg has finished starting up and begun writing
+        `path` (it writes the file header only once capture is really
+        running), or the process exits, or `timeout` passes. ffmpeg needs
+        a moment (device init, encoder init -- longer the first time, e.g.
+        while antivirus scans it) before it can honour a graceful 'q'; a
+        'q' sent earlier ends it with an EMPTY file that no player can
+        open. Returns True if capture is confirmed running."""
+        poll = getattr(proc, "poll", None)
+        if not callable(poll):
+            return False  # not a real process object -- nothing to wait on
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if poll() is not None:
+                return False
+            try:
+                if path.exists() and path.stat().st_size > 0:
+                    return True
+            except OSError:
+                pass
+            time.sleep(0.02)
+        return False
+
+    def _segment_path(self, index: int) -> Path:
+        """Temp path for the index-th (1-based) video segment. Segment 1
+        is video_tmp_path itself (so the crash-repair marker written in
+        start() keeps pointing at a real file); later ones sit next to
+        it as e.g. _recording_tmp_seg2.mp4."""
+        if index <= 1:
+            return self.video_tmp_path
+        return self.video_tmp_path.with_name(
+            f"{self.video_tmp_path.stem}_seg{index}{self.video_tmp_path.suffix}")
+
+    def pause(self) -> "tuple[bool, Optional[str]]":
+        """Stops capturing -- video AND audio -- until resume(), so
+        whatever happens on screen while paused never ends up in the
+        recording (matching Recorder.pause(), which already stops the
+        recorded EVENTS). The video timeline simply continues from the
+        last pre-pause frame at the first post-resume frame, the same
+        way Recorder._now() removes paused time from the event timeline.
+
+        Audio is silenced first, then the current ffmpeg process is
+        finished gracefully (same 'q' shutdown stop() uses) so that
+        segment is a complete, valid file. Safe to call while already
+        paused or before start() -- a no-op."""
+        with self._lock:
+            if self._paused or self._ffmpeg_proc is None:
+                return True, None
+            for recorder, _wav_path in self._audio_recorders:
+                recorder.paused = True
+            try:
+                self._stop_ffmpeg_gracefully()
+            finally:
+                self._ffmpeg_proc = None
+                self._paused = True
+            return True, None
+
+    def resume(self) -> "tuple[bool, Optional[str]]":
+        """Starts a fresh video segment and un-silences the audio. Safe
+        to call while not paused -- a no-op. If the new ffmpeg process
+        can't be started, the video (and audio) simply stay paused for
+        the rest of the recording and (False, reason) is returned; what
+        was captured so far is still kept by stop()."""
+        with self._lock:
+            if not self._paused:
+                return True, None
+            ffmpeg_path = find_ffmpeg()
+            if ffmpeg_path is None:
+                return False, "ffmpeg was not found on PATH."
+            seg_path = self._segment_path(len(self._segments) + 1)
+            cmd = _build_video_command(ffmpeg_path, seg_path, self.framerate, self.crf)
+            if cmd is None:
+                return False, "Could not determine the screen capture device for this platform."
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except Exception as e:
+                return False, f"Could not restart ffmpeg: {e}"
+            self._ffmpeg_proc = proc
+            self._segments.append(seg_path)
+            self._wait_until_capturing(proc, seg_path)
+            self._paused = False
+            for recorder, _wav_path in self._audio_recorders:
+                recorder.paused = False
+            return True, None
+
+    def _merge_segments(self) -> "tuple[bool, Optional[str]]":
+        """Joins the video segments produced by Pause/Resume (stream
+        copy, no re-encode) into video_tmp_path. Only called when there
+        is more than one segment. Segments with no usable video (e.g.
+        Resume immediately followed by Stop) are skipped."""
+        ffmpeg_path = find_ffmpeg()
+        if ffmpeg_path is None:
+            return False, "ffmpeg was not found on PATH for joining the video around Pause."
+        valid = [s for s in self._segments
+                 if s.is_file() and s.stat().st_size > 0
+                 and _probe_video(s, ffmpeg_path) is not False]
+        if not valid:
+            self._discard_segments()
+            return False, "Screen recording produced no usable video."
+        merged_path = self.video_tmp_path.with_name(
+            f"{self.video_tmp_path.stem}_merged{self.video_tmp_path.suffix}")
+        if len(valid) == 1:
+            try:
+                if valid[0] != self.video_tmp_path:
+                    valid[0].replace(self.video_tmp_path)
+            except OSError as e:
+                return False, f"Could not finalize recording: {e}"
+        else:
+            list_path = self.video_tmp_path.with_name(f"{self.video_tmp_path.stem}_segments.txt")
+            try:
+                lines = []
+                for s in valid:
+                    escaped = s.resolve().as_posix().replace("'", "'\\''")
+                    lines.append(f"file '{escaped}'")
+                list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                proc = subprocess.run(
+                    [ffmpeg_path, "-y", "-f", "concat", "-safe", "0",
+                     "-i", str(list_path), "-c", "copy", str(merged_path)],
+                    capture_output=True, timeout=300,
+                )
+            except Exception as e:
+                proc = None
+                err = str(e)
+            else:
+                err = ""
+            try:
+                list_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if proc is None or proc.returncode != 0 or not merged_path.exists():
+                try:
+                    merged_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                # Segments are deliberately left in place so the footage
+                # isn't lost when joining fails.
+                return False, (
+                    "Could not join the video segments created by Pause"
+                    + (f" ({err})" if err else "")
+                    + "; the separate segment files were kept in the task folder.")
+            try:
+                merged_path.replace(self.video_tmp_path)
+            except OSError as e:
+                return False, f"Could not finalize recording: {e}"
+        for s in self._segments:
+            if s != self.video_tmp_path:
+                try:
+                    s.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return True, None
+
+    def _discard_segments(self) -> None:
+        for s in self._segments:
+            try:
+                s.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def stop(self) -> "tuple[bool, Optional[str]]":
+        with self._lock:
+            return self._stop_with_marker_cleanup()
+
+    def _stop_with_marker_cleanup(self) -> "tuple[bool, Optional[str]]":
         try:
             return self._stop_inner()
         finally:
@@ -648,8 +848,26 @@ class ScreenRecorder:
         if self._ffmpeg_proc is not None:
             self._stop_ffmpeg_gracefully()
 
+        # Only ever true if the recording was paused at least once.
+        if len(self._segments) > 1:
+            ok, error = self._merge_segments()
+            if not ok:
+                return False, error
+
         if not self.video_tmp_path.exists():
             return False, "Screen recording produced no video file."
+        try:
+            empty = self.video_tmp_path.stat().st_size == 0
+        except OSError:
+            empty = False
+        if empty:
+            # ffmpeg was ended before it ever wrote anything -- an empty
+            # file would show up as an unplayable recording.mp4.
+            try:
+                self.video_tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False, "Screen recording produced no usable video."
 
         audio_paths = [
             wav_path for _recorder, wav_path in self._audio_recorders
@@ -684,6 +902,8 @@ class ScreenRecorder:
         won't open in most players). Falls back to a hard kill only if
         graceful shutdown doesn't finish in a reasonable time, so a
         stuck ffmpeg process can't hang Stop forever."""
+        if self._segments:
+            self._wait_until_capturing(self._ffmpeg_proc, self._segments[-1])
         try:
             self._ffmpeg_proc.stdin.write(b"q")
             self._ffmpeg_proc.stdin.flush()
@@ -790,6 +1010,29 @@ def _is_valid_playable_video(path: Path, ffmpeg_path: str) -> bool:
     except (ValueError, TypeError):
         return False
     return duration > 0.0
+
+
+def _probe_video(path: Path, ffmpeg_path: str) -> Optional[bool]:
+    """Like _is_valid_playable_video, but three-valued: True (has a real,
+    nonzero duration), False (ffprobe ran and says it's empty/broken), or
+    None (ffprobe itself couldn't be run, so nothing is known). Used where
+    a wrong "invalid" would throw away good footage -- callers treat None
+    as "assume fine"."""
+    try:
+        proc = subprocess.run(
+            [_ffprobe_for(ffmpeg_path), "-v", "error",
+             "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return False
+    try:
+        return float(proc.stdout.strip()) > 0.0
+    except (ValueError, TypeError):
+        return False
 
 
 def _mark_unrepairable(video_tmp_path: Path, final_path: Path) -> Optional[Path]:
@@ -983,4 +1226,3 @@ def scan_and_repair_orphaned_recordings(search_dirs: List[Path]) -> List[dict]:
             seen.add(resolved)
             results.append(_attempt_repair_one(marker_path))
     return results
-

@@ -1870,6 +1870,10 @@ select option {
   font-size: 10.5px;
   padding-left: calc(1.6em + 10px + 22px);
 }
+/* Without wrapping, the detail line squeezes the recording's name out of
+   the row; order keeps it below the row's own export/rename buttons. */
+#screen-recording-picker .task-picker-item { flex-wrap: wrap; }
+#screen-recording-picker .task-picker-item-details { order: 1; }
 
 /* Task/queue priority tag -- one small color-coded badge per tier,
    shown wherever a task or queue is listed (see app.js's own
@@ -4013,3 +4017,53 @@ html[data-theme="light"] .edit-field-group input:focus {
   border-color: var(--section-accent-bright);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--section-accent) 38%, transparent);
 }
+
+/* Clickable download links inside the Record tab's ffmpeg / tesseract
+   warning and error boxes: keep the box's own text colour (so they stay
+   readable in both themes) and underline so they read as links. */
+.field-error a.external-link,
+.toast-info a.external-link {
+  color: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.field-error a.external-link:hover,
+.toast-info a.external-link:hover { opacity: 0.8; }
+
+/* Permanent "download it from <website>" links under the Record tab's
+   ffmpeg / tesseract sections. */
+.muted-note a.external-link {
+  color: var(--section-accent);
+  font-weight: 600;
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+html[data-theme="light"] .muted-note a.external-link { color: var(--section-accent-bright); }
+.muted-note a.external-link:hover { opacity: 0.8; }
+
+/* -- Queue: per-task delete button and the "Create empty queue" popup ---- */
+.queue-card-delete {
+  flex-shrink: 0;
+  background: transparent;
+  border: 1px solid var(--danger);
+  border-radius: 6px;
+  color: var(--danger);
+  font-size: 11px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+.queue-card-delete:disabled { opacity: 0.4; cursor: default; }
+.queue-builder-dialog {
+  width: min(460px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+.queue-builder-tasks {
+  max-height: 180px;
+  overflow-y: auto;
+  margin-top: 8px;
+}
+.queue-builder-task { overflow-wrap: anywhere; }
