@@ -134,6 +134,22 @@ def _export_recordings_dir() -> Path:
     return PLAY_RECORDINGS_DIR
 
 
+def _preview_base64(image_path, max_dim: int = 320) -> Optional[str]:
+    """Small PNG thumbnail of a saved image, or None."""
+    try:
+        import base64
+        import io
+        from PIL import Image
+        with Image.open(image_path) as img:
+            img = img.convert("RGB")
+            img.thumbnail((max_dim, max_dim))
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return None
+
+
 def _free_path(path: Path) -> Path:
     """path, or "name (2).ext" etc. so nothing is ever overwritten."""
     candidate, n = path, 2
@@ -6286,6 +6302,22 @@ class Api:
                 depths.append(depth)
         return depths
 
+    def _screenshot_to_gallery(self, params: Optional[dict]):
+        """Takes the screenshot with this app's own window hidden, so it
+        shows what's behind it rather than memory_asst itself."""
+        try:
+            self._window.hide()
+            time.sleep(0.6)  # let the window actually disappear
+        except Exception:
+            pass
+        try:
+            return special_actions.save_screenshot(params)
+        finally:
+            try:
+                self._window.show()
+            except Exception:
+                pass
+
     def _save_screenshot_preview(self, preview_b64: str, position: int) -> Optional[str]:
         """Decodes and saves a Screenshot step's captured preview PNG
         (see insert_special_action) under the loaded task's own folder,
@@ -7999,6 +8031,19 @@ class Api:
         # bloating every future load/save of this task's JSON for no
         # benefit once it's safely on disk. The raw bytes never touch
         # the saved event itself; only the relative path does.
+        # Inserting a Screenshot also takes it now, into the gallery
+        # (desktop window only). Playing the task takes a new one.
+        gallery_note = ""
+        if (action_id == "screenshot" and self._window is not None
+                and not self._expose_server.is_remote_call()):
+            ok, error, saved_path = self._screenshot_to_gallery(params)
+            if ok:
+                gallery_note = f" Screenshot saved to {saved_path}."
+                preview = _preview_base64(saved_path)
+                if preview:  # so the step's thumbnail matches the file
+                    params = {**(params or {}), "previewPngBase64": preview}
+            else:
+                gallery_note = f" The screenshot could not be saved: {error}"
         if action_id == "screenshot" and params and params.get("previewPngBase64"):
             params = dict(params)
             preview_b64 = params.pop("previewPngBase64")
@@ -8015,7 +8060,7 @@ class Api:
         # confirmation of what was just chosen, not a re-description in
         # different words.
         position_phrase = "at the very beginning" if position == 0 else f"after step {position}"
-        self._edit_insert_toast = f"Successfully added {action.label} {position_phrase}."
+        self._edit_insert_toast = f"Successfully added {action.label} {position_phrase}.{gallery_note}"
         self._push_edit_state()
         self._clear_toast_soon("_edit_insert_toast")  # one-shot
         return {"ok": True}

@@ -365,7 +365,30 @@ def _first_success(attempts: List[Callable[[], "tuple[bool, Optional[str]]"]]) -
 
 # -- Capture --------------------------------------------------------------
 
+def pictures_dir():
+    """The user's real Pictures folder, the one their photo gallery
+    shows. On Windows it is often moved (OneDrive backup), so ask the
+    registry instead of assuming ~/Pictures."""
+    import os
+    from pathlib import Path
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion"
+                                r"\Explorer\User Shell Folders") as key:
+                return Path(os.path.expandvars(winreg.QueryValueEx(key, "My Pictures")[0]))
+        except (ImportError, OSError):
+            pass
+    return Path.home() / "Pictures"
+
+
 def _screenshot(params: Optional[dict]) -> "tuple[bool, Optional[str]]":
+    ok, error, _path = save_screenshot(params)
+    return ok, error
+
+
+def save_screenshot(params: Optional[dict]) -> "tuple[bool, Optional[str], object]":
     """Saves a timestamped PNG to the user's Pictures folder (created
     if missing) -- Recorded Tasks/Saved Queues are for task data, a
     screenshot is user content, so it doesn't belong in either.
@@ -377,13 +400,15 @@ def _screenshot(params: Optional[dict]) -> "tuple[bool, Optional[str]]":
     Absent or {"mode": "full"} captures the whole screen, same as
     before this parameter existed."""
     from datetime import datetime
-    from pathlib import Path
-    out_dir = Path.home() / "Pictures" / "memory_asst Screenshots"
+    out_dir = pictures_dir() / "memory_asst Screenshots"
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
     except OSError as e:
-        return False, f"Could not create screenshot folder: {e}"
-    out_path = out_dir / f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        return False, f"Could not create screenshot folder: {e}", None
+    stem = f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+    out_path, n = out_dir / f"{stem}.png", 2
+    while out_path.exists():  # two in the same second: keep both
+        out_path, n = out_dir / f"{stem}_{n}.png", n + 1
 
     region = None
     if params and params.get("mode") == "region":
@@ -391,39 +416,41 @@ def _screenshot(params: Optional[dict]) -> "tuple[bool, Optional[str]]":
             region = (int(params["x"]), int(params["y"]),
                       int(params["width"]), int(params["height"]))
         except (KeyError, TypeError, ValueError):
-            return False, "Screenshot region parameters were invalid."
+            return False, "Screenshot region parameters were invalid.", None
 
     if sys.platform == "win32":
         try:
             from PIL import ImageGrab
             if region is not None:
                 x, y, w, h = region
-                img = ImageGrab.grab(bbox=(x, y, x + w, y + h))
+                img = ImageGrab.grab(bbox=(x, y, x + w, y + h), all_screens=True)
             else:
                 img = ImageGrab.grab()
             img.save(out_path)
-            return True, None
+            return True, None, out_path
         except Exception as e:
-            return False, f"Screenshot failed: {e}"
+            return False, f"Screenshot failed: {e}", None
     elif sys.platform.startswith("linux"):
         if region is not None:
             x, y, w, h = region
             # No single tool is guaranteed present -- scrot's explicit
             # geometry flag first, ImageMagick's crop as a fallback.
-            return _first_success([
+            ok, error = _first_success([
                 lambda: _run_cmd(["scrot", "-a", f"{x},{y},{w},{h}", str(out_path)]),
                 lambda: _run_cmd(["import", "-window", "root",
                                    "-crop", f"{w}x{h}+{x}+{y}", "+repage", str(out_path)]),
             ])
+            return ok, error, out_path if ok else None
         # No single tool is guaranteed present across desktop
         # environments -- tried in rough order of how common each is.
-        return _first_success([
+        ok, error = _first_success([
             lambda: _run_cmd(["gnome-screenshot", "-f", str(out_path)]),
             lambda: _run_cmd(["spectacle", "-b", "-n", "-o", str(out_path)]),
             lambda: _run_cmd(["scrot", str(out_path)]),
             lambda: _run_cmd(["import", "-window", "root", str(out_path)]),
         ])
-    return False, "Screenshot isn't implemented on this platform."
+        return ok, error, out_path if ok else None
+    return False, "Screenshot isn't implemented on this platform.", None
 
 
 # -- Audio ------------------------------------------------------------------
